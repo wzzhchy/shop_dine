@@ -55,61 +55,57 @@ export async function GET() {
   `;
   const visibleUserIds = [userId, ...orgMemberIds.map((r) => (r as Record<string, number>).user_id)];
 
-  // Admin sees all token usage; org members see org-wide usage; others see only their own
-  const [summary, byModel, byDate] = isAdmin
-    ? await Promise.all([
-        sql`SELECT
-          COALESCE(SUM(prompt_tokens), 0) as prompt_tokens,
-          COALESCE(SUM(completion_tokens), 0) as completion_tokens,
-          COALESCE(SUM(total_tokens), 0) as total_tokens,
-          COUNT(*)::int as request_count
-        FROM token_usage`,
-        sql`SELECT
-          model,
-          COALESCE(SUM(prompt_tokens), 0) as prompt_tokens,
-          COALESCE(SUM(completion_tokens), 0) as completion_tokens,
-          COALESCE(SUM(total_tokens), 0) as total_tokens,
-          COUNT(*)::int as request_count
-        FROM token_usage
-        GROUP BY model
-        ORDER BY SUM(total_tokens) DESC`,
-        sql`SELECT
-          DATE(created_at) as date,
-          COALESCE(SUM(total_tokens), 0) as total_tokens,
-          COUNT(*)::int as request_count
-        FROM token_usage
-        WHERE created_at >= NOW() - INTERVAL '30 days'
-        GROUP BY DATE(created_at)
-        ORDER BY date DESC`,
-      ])
-    : await Promise.all([
-        sql`SELECT
-          COALESCE(SUM(prompt_tokens), 0) as prompt_tokens,
-          COALESCE(SUM(completion_tokens), 0) as completion_tokens,
-          COALESCE(SUM(total_tokens), 0) as total_tokens,
-          COUNT(*)::int as request_count
-        FROM token_usage WHERE user_id = ANY(${visibleUserIds})`,
-        sql`SELECT
-          model,
-          COALESCE(SUM(prompt_tokens), 0) as prompt_tokens,
-          COALESCE(SUM(completion_tokens), 0) as completion_tokens,
-          COALESCE(SUM(total_tokens), 0) as total_tokens,
-          COUNT(*)::int as request_count
-        FROM token_usage WHERE user_id = ANY(${visibleUserIds})
-        GROUP BY model
-        ORDER BY SUM(total_tokens) DESC`,
-        sql`SELECT
-          DATE(created_at) as date,
-          COALESCE(SUM(total_tokens), 0) as total_tokens,
-          COUNT(*)::int as request_count
-        FROM token_usage WHERE user_id = ANY(${visibleUserIds})
-          AND created_at >= NOW() - INTERVAL '30 days'
-        GROUP BY DATE(created_at)
-        ORDER BY date DESC`,
-      ]);
+  // Personal usage (current user only)
+  const [personalSummary] = await Promise.all([
+    sql`SELECT
+      COALESCE(SUM(prompt_tokens), 0) as prompt_tokens,
+      COALESCE(SUM(completion_tokens), 0) as completion_tokens,
+      COALESCE(SUM(total_tokens), 0) as total_tokens,
+      COUNT(*)::int as request_count
+    FROM token_usage WHERE user_id = ${userId}`,
+  ]);
+
+  // Org / admin usage (broader scope)
+  const scopeFilter = sql`user_id = ANY(${visibleUserIds})`;
+
+  const [orgSummary, byModel, byDate] = await Promise.all([
+    sql`SELECT
+      COALESCE(SUM(prompt_tokens), 0) as prompt_tokens,
+      COALESCE(SUM(completion_tokens), 0) as completion_tokens,
+      COALESCE(SUM(total_tokens), 0) as total_tokens,
+      COUNT(*)::int as request_count
+    FROM token_usage WHERE ${scopeFilter}`,
+    sql`SELECT
+      CASE
+        WHEN model = 'claude-sonnet-4.5' THEN 'anthropic/claude-sonnet-4.5'
+        WHEN model = 'gemini-2.0-flash' THEN 'google/gemini-2.0-flash'
+        WHEN model IN ('gpt-oss-120b', 'cerebras/gpt-oss-120b') THEN 'openai/gpt-oss-120b'
+        WHEN model = 'text-embedding' THEN 'google/text-embedding'
+        WHEN model = 'sdxl' THEN 'stability/sdxl'
+        WHEN model IN ('qwen-3-235b-a22b-instruct-2507', 'cerebras/qwen-3-235b') THEN 'alibaba/qwen-3-235b'
+        WHEN model IN ('meta/llama-3.1-8b-instruct', 'cerebras/llama3.1-8b') THEN 'meta/llama-3.1-8b'
+        ELSE model
+      END as model,
+      COALESCE(SUM(prompt_tokens), 0) as prompt_tokens,
+      COALESCE(SUM(completion_tokens), 0) as completion_tokens,
+      COALESCE(SUM(total_tokens), 0) as total_tokens,
+      COUNT(*)::int as request_count
+    FROM token_usage WHERE ${scopeFilter}
+    GROUP BY 1
+    ORDER BY SUM(total_tokens) DESC`,
+    sql`SELECT
+      DATE(created_at) as date,
+      COALESCE(SUM(total_tokens), 0) as total_tokens,
+      COUNT(*)::int as request_count
+    FROM token_usage WHERE ${scopeFilter}
+      AND created_at >= NOW() - INTERVAL '30 days'
+    GROUP BY DATE(created_at)
+    ORDER BY date DESC`,
+  ]);
 
   return NextResponse.json({
-    summary: summary[0],
+    summary: orgSummary[0],
+    personal: personalSummary[0],
     byModel,
     byDate,
   });

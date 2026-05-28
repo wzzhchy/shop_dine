@@ -1,10 +1,11 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { getDictionary, type Locale } from "@/lib/i18n";
 import LanguageSwitcher from "@/components/LanguageSwitcher";
+import TrialLeadSearch from "@/components/TrialLeadSearch";
 
 function SignupForm({ t }: { t: ReturnType<typeof getDictionary>["landing"] }) {
   const [status, setStatus] = useState<"idle" | "loading" | "success" | "error">("idle");
@@ -100,7 +101,7 @@ function SignupForm({ t }: { t: ReturnType<typeof getDictionary>["landing"] }) {
           <label className="block text-sm font-medium text-gray-300 mb-1">{t.formGoals}</label>
           <textarea name="goals" rows={3} className="w-full px-4 py-2.5 bg-white/10 border border-white/20 rounded-lg text-white placeholder-gray-400 focus:outline-none focus:border-red-400" placeholder={t.formGoalsPlaceholder} />
         </div>
-        <button type="submit" disabled={status === "loading"} className="w-full bg-red-500 hover:bg-red-600 disabled:bg-red-500/50 text-white py-3 rounded-lg font-medium transition-colors text-lg">
+        <button type="submit" disabled={status === "loading"} className="w-full bg-red-700 hover:bg-red-800 disabled:bg-red-500/50 text-white py-3 rounded-lg font-medium transition-colors text-lg">
           {status === "loading" ? t.formSubmitting : t.formSubmit}
         </button>
         {status === "error" && <p className="text-red-400 text-sm text-center">{t.formError}</p>}
@@ -116,22 +117,20 @@ export default function Home() {
   const t = dict.landing;
   const tc = dict.common;
 
-  const [user, setUser] = useState<{ name?: string; picture?: string; email?: string } | null>(null);
-  const [platformStats, setPlatformStats] = useState<{
-    today: { total_tokens: number; request_count: number };
-    users: number;
-    nextResetUtc: string;
-    user?: { todayTokens: number; dailyTokenLimit: number; remainingTokens: number | null; plan: string; unlimited: boolean };
-  } | null>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const closeMobileMenu = useCallback(() => setMobileMenuOpen(false), []);
 
+  const isYeoso = typeof window !== "undefined" && window.location.hostname.endsWith("yeoso.com");
+  const cnContact = isYeoso ? { name: "Jason", phone: "15221611137" } : { name: "Helen Lan", phone: "17318011997" };
+  const siteLinks = isYeoso
+    ? [{ href: "https://www.tsoai.com", label: "www.tsoai.com" }, { href: "https://yeoso.com", label: "yeoso.com" }]
+    : [{ href: "https://jytech.us", label: "jytech.us" }];
+
+  const [user, setUser] = useState<{ name?: string; picture?: string; email?: string } | null>(null);
   useEffect(() => {
     fetch("/auth/profile")
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => { if (data?.email || data?.name) setUser(data); })
-      .catch(() => {});
-    fetch("/api/status")
-      .then((res) => res.json())
-      .then((data) => setPlatformStats(data))
       .catch(() => {});
   }, []);
 
@@ -146,23 +145,42 @@ export default function Home() {
   ];
 
   const caseStudies = [
-    { company: "Sienovo", industry: "Edge AI / Hardware", agents: 3, results: t.caseSienovo },
-    { company: "MedTravel China", industry: "Dental Tourism", agents: 5, results: t.caseMedTravel },
-    { company: "GPULaw", industry: "Legal Tech", agents: 4, results: t.caseGpuLaw },
+    { company: "DK Wholesale", industry: "Wholesale Distribution", agents: 4, results: t.caseDkWholesale },
+    { company: "US ProGlove", industry: "Industrial Safety", agents: 3, results: t.caseUsProglove },
+    { company: "GPULaw", industry: "Legal Services SaaS", agents: 1, results: t.caseGpuLaw },
   ];
 
   const pricingPlans = [
-    { name: t.planStarter, price: t.planStarterPrice, period: "", description: t.planStarterDesc, features: [t.feat2Agents, t.feat100Emails, t.feat1Project, t.featFreeModels, t.featBYOK, t.featCommunity, t.featBasicTemplates], cta: t.ctaStarterFree, highlight: false, plan: "starter", disabled: false, minCommitment: false },
-    { name: t.planGrowth, price: t.planGrowthPrice, period: t.perMonth, description: t.planGrowthDesc, features: [t.feat10Agents, t.feat2000Emails, t.feat5Projects, t.featCrm, t.featSeoContent, t.featSocialAuto, t.featPriority], cta: t.ctaStartTrial, highlight: true, plan: "growth", disabled: false, minCommitment: true },
-    { name: t.planScale, price: t.planScalePrice, period: t.perMonth, description: t.planScaleDesc, features: [t.featUnlimitedAgents, t.feat10000Emails, t.featUnlimitedProjects, t.featCustomAgent, t.featMultiChannel, t.featAdvAnalytics, t.featDedicated, t.featWhiteLabel], cta: t.ctaGetStarted, highlight: false, plan: "scale", disabled: false, minCommitment: true },
-    { name: t.planEnterprise, price: t.planEnterprisePrice, period: "", description: t.planEnterpriseDesc, features: [t.featEverythingScale, t.featDedicatedInfra, t.featCustomTraining, t.featSla, t.featSso, t.featOnPrem, t.featCustomApi, t.featAccountManager, t.featVolumeEmail], cta: t.ctaContactSales, highlight: false, plan: "enterprise", disabled: false, minCommitment: true },
+    { name: t.planStarter, price: t.planStarterPrice, period: "", description: t.planStarterDesc, features: [t.feat2Agents, t.featUnlimitedContacts, t.feat100Emails, t.feat1Project, t.featFreeModels, t.featFreeMedia, t.featSocialMedia, t.featBasicTemplates, t.featTeam5, t.featDashboardReports], cta: t.ctaStarterFree, highlight: false, plan: "starter", disabled: false, minCommitment: false },
+    { name: t.planGrowth, price: t.planGrowthPrice, period: t.perMonth, description: t.planGrowthDesc, features: [t.featUnlimitedAgents, t.featUnlimitedContacts, t.featFastModels, t.featByokMarket, t.featBYOK, t.feat2000Emails, t.featCrm, t.featSeoContent, t.featSocialAuto, t.featTeamUnlimited, t.featPriority], cta: t.ctaStartTrial, highlight: true, plan: "growth", disabled: false, minCommitment: true },
+    { name: t.planScale, price: t.planScalePrice, period: t.perMonth, description: t.planScaleDesc, features: [t.featUnlimitedAgents, t.featUnlimitedContacts, t.featFastModels, t.featByokMarket, t.featBYOK, t.feat10000Emails, t.featCustomAgent, t.featTeamUnlimited, t.featAdvAnalytics, t.featDedicated], cta: t.ctaGetStarted, highlight: false, plan: "scale", disabled: false, minCommitment: true },
+    { name: t.planEnterprise, price: t.planEnterprisePrice, period: "", description: t.planEnterpriseDesc, features: [t.featEverythingScale, t.featDedicatedInfra, t.featCustomTraining, t.featSla, t.featSso, t.featOnPrem, t.featCustomApi, t.featAccountManager, t.featVolumeEmail, t.featWhiteLabel], cta: t.ctaContactSales, highlight: false, plan: "enterprise", disabled: false, minCommitment: true },
   ];
 
   const stats = [
+    { value: "300+", label: t.statModels },
     { value: "30+", label: t.statSkills },
     { value: "24/7", label: t.statOperation },
     { value: "10K+", label: t.statEmails },
-    { value: "3", label: t.statProducts },
+  ];
+
+  const bestFitCards = [
+    { title: t.bestFit1Title, description: t.bestFit1Desc },
+    { title: t.bestFit2Title, description: t.bestFit2Desc },
+    { title: t.bestFit3Title, description: t.bestFit3Desc },
+  ];
+
+  const launchCards = [
+    { title: t.launch1Title, description: t.launch1Desc },
+    { title: t.launch2Title, description: t.launch2Desc },
+    { title: t.launch3Title, description: t.launch3Desc },
+  ];
+
+  const followUpCards = [
+    { day: t.followUp1Day, title: t.followUp1Title, description: t.followUp1Desc },
+    { day: t.followUp2Day, title: t.followUp2Title, description: t.followUp2Desc },
+    { day: t.followUp3Day, title: t.followUp3Title, description: t.followUp3Desc },
+    { day: t.followUp4Day, title: t.followUp4Title, description: t.followUp4Desc },
   ];
 
   const steps = [
@@ -171,8 +189,49 @@ export default function Home() {
     { step: "3", title: t.step3Title, description: t.step3Desc },
   ];
 
+  const pageUrl = `https://autoclaw.jytech.us/${locale}`;
+  const structuredData = {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        name: "AutoClaw",
+        url: "https://autoclaw.jytech.us",
+        inLanguage: locale,
+        potentialAction: {
+          "@type": "SearchAction",
+          target: `${pageUrl}#try-it`,
+          "query-input": "required name=target-market",
+        },
+      },
+      {
+        "@type": "SoftwareApplication",
+        name: "AutoClaw",
+        applicationCategory: "BusinessApplication",
+        operatingSystem: "Web",
+        url: pageUrl,
+        description: t.heroDescription,
+      },
+      {
+        "@type": "Organization",
+        name: "AutoClaw",
+        url: "https://autoclaw.jytech.us",
+        contactPoint: {
+          "@type": "ContactPoint",
+          telephone: "+1-415-518-2187",
+          contactType: "sales",
+          url: "https://calendly.com/jytech",
+        },
+      },
+    ],
+  };
+
   return (
     <>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: JSON.stringify(structuredData) }}
+      />
       {/* Header */}
       <header className="sticky top-0 z-50 bg-white/95 backdrop-blur border-b border-gray-100">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
@@ -184,8 +243,9 @@ export default function Home() {
             <nav className="hidden md:flex items-center gap-8 text-sm font-medium text-gray-600">
               <a href="#agents" className="hover:text-primary transition-colors">{tc.agents}</a>
               <a href="#how-it-works" className="hover:text-primary transition-colors">{t.howItWorks}</a>
-              <a href="#cases" className="hover:text-primary transition-colors">{t.caseStudies}</a>
+              <Link href={`/${locale}/use-cases`} className="hover:text-primary transition-colors">{t.caseStudies}</Link>
               <a href="#pricing" className="hover:text-primary transition-colors">{t.pricing}</a>
+              <Link href={`/${locale}/leaderboard`} className="hover:text-primary transition-colors">{locale === "zh" || locale === "zh-TW" ? "排行榜" : "Leaderboard"}</Link>
               <a href={`/${locale}/dashboard`} className="hover:text-primary transition-colors">{tc.dashboard}</a>
               <LanguageSwitcher locale={locale} />
               {user ? (
@@ -200,43 +260,108 @@ export default function Home() {
                     )}
                     <span className="text-sm text-gray-700 max-w-[100px] truncate">{user.name || user.email}</span>
                   </a>
-                  <a href="/auth/logout" className="text-xs text-gray-400 hover:text-red-500 transition-colors">{tc.logOut}</a>
+                  <Link href="/auth/logout" className="text-xs text-gray-400 hover:text-red-500 transition-colors">{tc.logOut}</Link>
                 </div>
               ) : (
                 <a href={`/auth/login?returnTo=/${locale}/dashboard/reports`} className="bg-primary text-white px-5 py-2 rounded-lg hover:bg-primary-dark transition-colors">{t.getStarted}</a>
               )}
             </nav>
-            {/* Mobile nav */}
-            <div className="flex md:hidden items-center gap-3">
-              <LanguageSwitcher locale={locale} />
-              {user ? (
-                <a href={`/${locale}/dashboard`} className="text-sm text-primary font-medium">{tc.dashboard}</a>
+            {/* Mobile nav toggle */}
+            <button
+              className="flex md:hidden items-center justify-center w-10 h-10 rounded-lg hover:bg-gray-100 transition-colors"
+              onClick={() => setMobileMenuOpen((prev) => !prev)}
+              aria-label="Toggle menu"
+            >
+              {mobileMenuOpen ? (
+                <svg className="w-6 h-6 text-gray-700" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
               ) : (
-                <a href={`/auth/login?returnTo=/${locale}/dashboard/reports`} className="bg-primary text-white px-4 py-2 rounded-lg text-sm">{t.getStarted}</a>
+                <svg className="w-6 h-6 text-gray-700" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5" />
+                </svg>
               )}
-            </div>
+            </button>
           </div>
         </div>
+
+        {/* Mobile menu panel */}
+        {mobileMenuOpen && (
+          <div className="md:hidden border-t border-gray-100 bg-white">
+            <nav className="max-w-7xl mx-auto px-4 py-4 flex flex-col gap-1">
+              <a href="#agents" onClick={closeMobileMenu} className="px-3 py-2.5 rounded-lg text-gray-700 hover:bg-gray-50 font-medium text-sm transition-colors">{tc.agents}</a>
+              <a href="#how-it-works" onClick={closeMobileMenu} className="px-3 py-2.5 rounded-lg text-gray-700 hover:bg-gray-50 font-medium text-sm transition-colors">{t.howItWorks}</a>
+              <Link href={`/${locale}/use-cases`} onClick={closeMobileMenu} className="px-3 py-2.5 rounded-lg text-gray-700 hover:bg-gray-50 font-medium text-sm transition-colors">{t.caseStudies}</Link>
+              <a href="#pricing" onClick={closeMobileMenu} className="px-3 py-2.5 rounded-lg text-gray-700 hover:bg-gray-50 font-medium text-sm transition-colors">{t.pricing}</a>
+              <Link href={`/${locale}/leaderboard`} onClick={closeMobileMenu} className="px-3 py-2.5 rounded-lg text-gray-700 hover:bg-gray-50 font-medium text-sm transition-colors">{locale === "zh" || locale === "zh-TW" ? "排行榜" : "Leaderboard"}</Link>
+              <a href={`/${locale}/dashboard`} onClick={closeMobileMenu} className="px-3 py-2.5 rounded-lg text-gray-700 hover:bg-gray-50 font-medium text-sm transition-colors">{tc.dashboard}</a>
+              <div className="border-t border-gray-100 mt-2 pt-3 flex items-center justify-between px-3">
+                <LanguageSwitcher locale={locale} />
+                {user ? (
+                  <div className="flex items-center gap-3">
+                    <a href={`/${locale}/dashboard`} className="flex items-center gap-2">
+                      {user.picture ? (
+                        <img src={user.picture} alt={user.name || "User"} className="w-7 h-7 rounded-full border-2 border-red-200" referrerPolicy="no-referrer" />
+                      ) : (
+                        <div className="w-7 h-7 rounded-full bg-primary text-white flex items-center justify-center text-xs font-bold">
+                          {(user.name || user.email || "U")[0].toUpperCase()}
+                        </div>
+                      )}
+                      <span className="text-sm text-gray-700 max-w-[100px] truncate">{user.name || user.email}</span>
+                    </a>
+                    <Link href="/auth/logout" className="text-xs text-gray-400 hover:text-red-500">{tc.logOut}</Link>
+                  </div>
+                ) : (
+                  <a href={`/auth/login?returnTo=/${locale}/dashboard/reports`} className="bg-primary text-white px-5 py-2 rounded-lg text-sm font-medium">{t.getStarted}</a>
+                )}
+              </div>
+            </nav>
+          </div>
+        )}
       </header>
 
       <main>
         {/* Hero */}
-        <section className="bg-gradient-to-br from-slate-900 via-red-950 to-slate-900 text-white">
+        <section className="bg-gradient-to-br from-gray-900 via-red-900 to-gray-900 text-white">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-24 md:py-36 text-center">
-            <p className="text-red-400 font-semibold text-sm uppercase tracking-wider mb-4">{t.heroTag}</p>
+            <p className="text-red-300 font-semibold text-sm uppercase tracking-wider mb-4">{t.heroTag}</p>
             <h1 className="text-4xl md:text-6xl font-bold leading-tight mb-6 max-w-4xl mx-auto">
-              {t.heroTitle} <span className="text-red-400">{t.heroTitleHighlight}</span>
+              {t.heroTitle} <span className="text-red-300">{t.heroTitleHighlight}</span>
             </h1>
             <p className="text-xl text-gray-300 mb-10 max-w-2xl mx-auto leading-relaxed">{t.heroDescription}</p>
             <div className="flex flex-col sm:flex-row gap-4 justify-center">
-              <a href={`/auth/login?returnTo=/${locale}/dashboard/reports`} className="bg-red-500 hover:bg-red-600 text-white px-8 py-4 rounded-lg font-medium text-lg transition-colors">{t.startFree}</a>
-              <a href="#how-it-works" className="border border-gray-500 hover:border-white text-white px-8 py-4 rounded-lg font-medium text-lg transition-colors">{t.seeHowItWorks}</a>
+              <a href={`/auth/login?returnTo=/${locale}/dashboard/reports`} className="bg-red-700 hover:bg-red-800 text-white px-8 py-4 rounded-lg font-medium text-lg transition-colors">{t.startFree}</a>
+              <a href="#signup" className="border border-red-400/50 hover:border-red-300 text-white px-8 py-4 rounded-lg font-medium text-lg transition-colors">{t.bookCallCta}</a>
             </div>
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-6 mt-20 pt-12 border-t border-gray-700 max-w-3xl mx-auto">
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-6 mt-20 pt-12 border-t border-red-500/30 max-w-3xl mx-auto">
               {stats.map((stat) => (
                 <div key={stat.label} className="text-center">
-                  <p className="text-3xl font-bold text-white">{stat.value}</p>
-                  <p className="text-gray-400 text-sm mt-1">{stat.label}</p>
+                  <p className="text-3xl font-bold text-red-300">{stat.value}</p>
+                  <p className="text-red-100/70 text-sm mt-1">{stat.label}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        {/* Trial Lead Search */}
+        <section id="try-it" className="py-16 bg-white border-b border-gray-100">
+          <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8">
+            <TrialLeadSearch t={t} locale={locale} />
+          </div>
+        </section>
+
+        <section className="py-20 bg-gray-50">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div className="text-center mb-12">
+              <h2 className="text-3xl md:text-4xl font-bold mb-4">{t.bestFitTitle}</h2>
+              <p className="text-lg text-gray-500 max-w-3xl mx-auto">{t.bestFitSubtitle}</p>
+            </div>
+            <div className="grid md:grid-cols-3 gap-6">
+              {bestFitCards.map((card) => (
+                <div key={card.title} className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
+                  <h3 className="text-lg font-semibold text-gray-900 mb-3">{card.title}</h3>
+                  <p className="text-sm leading-relaxed text-gray-600">{card.description}</p>
                 </div>
               ))}
             </div>
@@ -293,6 +418,47 @@ export default function Home() {
           </div>
         </section>
 
+        <section className="py-20 bg-white border-y border-gray-100">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div className="text-center mb-12">
+              <h2 className="text-3xl md:text-4xl font-bold mb-4">{t.launchTitle}</h2>
+              <p className="text-lg text-gray-500 max-w-3xl mx-auto">{t.launchSubtitle}</p>
+            </div>
+            <div className="grid md:grid-cols-3 gap-6">
+              {launchCards.map((card, index) => (
+                <div key={card.title} className="rounded-2xl bg-slate-900 text-white p-6">
+                  <p className="text-sm font-semibold text-red-300 mb-3">0{index + 1}</p>
+                  <h3 className="text-xl font-semibold mb-3">{card.title}</h3>
+                  <p className="text-sm leading-relaxed text-slate-300">{card.description}</p>
+                </div>
+              ))}
+            </div>
+            <div className="mt-10 text-center">
+              <a href="#signup" className="inline-flex items-center justify-center rounded-lg bg-red-700 px-8 py-4 text-lg font-medium text-white transition-colors hover:bg-red-800">
+                {t.bookCallCta}
+              </a>
+            </div>
+          </div>
+        </section>
+
+        <section className="py-20 bg-gray-50">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div className="text-center mb-12">
+              <h2 className="text-3xl md:text-4xl font-bold mb-4">{t.followUpTitle}</h2>
+              <p className="text-lg text-gray-500 max-w-3xl mx-auto">{t.followUpSubtitle}</p>
+            </div>
+            <div className="grid md:grid-cols-2 xl:grid-cols-4 gap-6">
+              {followUpCards.map((card) => (
+                <div key={card.day + card.title} className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
+                  <p className="text-sm font-semibold text-red-600 mb-3">{card.day}</p>
+                  <h3 className="text-lg font-semibold text-gray-900 mb-3">{card.title}</h3>
+                  <p className="text-sm leading-relaxed text-gray-600">{card.description}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
+
         {/* Case Studies */}
         <section id="cases" className="py-20 bg-white">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
@@ -300,16 +466,16 @@ export default function Home() {
               <h2 className="text-3xl md:text-4xl font-bold mb-4">{t.casesTitle}</h2>
               <p className="text-lg text-gray-500 max-w-2xl mx-auto">{t.casesSubtitle}</p>
             </div>
-            <div className="grid md:grid-cols-3 gap-8">
+            <div className="grid sm:grid-cols-2 md:grid-cols-3 gap-4 sm:gap-6 md:gap-8">
               {caseStudies.map((cs) => (
                 <div key={cs.company} className="rounded-xl border border-gray-100 overflow-hidden hover:shadow-lg transition-shadow">
-                  <div className="bg-gradient-to-r from-red-600 to-red-700 p-6 text-white">
+                  <div className="bg-gradient-to-r from-red-600 to-red-700 p-4 sm:p-6 text-white">
                     <p className="text-red-200 text-xs uppercase tracking-wider mb-1">{cs.industry}</p>
-                    <h3 className="text-2xl font-bold">{cs.company}</h3>
+                    <h3 className="text-xl sm:text-2xl font-bold">{cs.company}</h3>
                   </div>
-                  <div className="p-6">
-                    <div className="flex items-center gap-2 mb-4">
-                      <span className="bg-red-50 text-primary text-sm font-semibold px-3 py-1 rounded-full">{cs.agents} {t.aiAgents}</span>
+                  <div className="p-4 sm:p-6">
+                    <div className="flex items-center gap-2 mb-3 sm:mb-4">
+                      <span className="bg-red-50 text-primary text-xs sm:text-sm font-semibold px-3 py-1 rounded-full">{cs.agents} {t.aiAgents}</span>
                     </div>
                     <p className="text-gray-500 text-sm leading-relaxed">{cs.results}</p>
                   </div>
@@ -319,57 +485,6 @@ export default function Home() {
           </div>
         </section>
 
-        {/* Live Platform Stats + User Quota */}
-        {platformStats && (
-          <section className="py-8 bg-white border-b border-gray-100">
-            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-              <div className="flex flex-col sm:flex-row items-center justify-center gap-6 sm:gap-10 text-center">
-                <div>
-                  <p className="text-2xl font-bold">{Number(platformStats.today.total_tokens) >= 1_000_000 ? `${(Number(platformStats.today.total_tokens) / 1_000_000).toFixed(1)}M` : Number(platformStats.today.total_tokens) >= 1_000 ? `${(Number(platformStats.today.total_tokens) / 1_000).toFixed(1)}K` : String(platformStats.today.total_tokens)}</p>
-                  <p className="text-xs text-gray-500">{t.statTokensToday}</p>
-                </div>
-                <div className="hidden sm:block w-px h-8 bg-gray-200" />
-                <div>
-                  <p className="text-2xl font-bold">{platformStats.users}</p>
-                  <p className="text-xs text-gray-500">{t.statUsers}</p>
-                </div>
-                {platformStats.user && !platformStats.user.unlimited && (
-                  <>
-                    <div className="hidden sm:block w-px h-8 bg-gray-200" />
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <div className="w-24 bg-gray-100 rounded-full h-2 overflow-hidden">
-                          <div
-                            className={`h-full rounded-full ${
-                              platformStats.user.todayTokens / platformStats.user.dailyTokenLimit > 0.9 ? "bg-red-500" :
-                              platformStats.user.todayTokens / platformStats.user.dailyTokenLimit > 0.7 ? "bg-yellow-500" : "bg-green-500"
-                            }`}
-                            style={{ width: `${Math.min(100, (platformStats.user.todayTokens / platformStats.user.dailyTokenLimit) * 100)}%` }}
-                          />
-                        </div>
-                        <span className="text-sm font-bold">
-                          {platformStats.user.remainingTokens !== null
-                            ? (platformStats.user.remainingTokens >= 1_000_000
-                              ? `${(platformStats.user.remainingTokens / 1_000_000).toFixed(1)}M`
-                              : platformStats.user.remainingTokens >= 1_000
-                              ? `${(platformStats.user.remainingTokens / 1_000).toFixed(0)}K`
-                              : String(platformStats.user.remainingTokens))
-                            : "0"}
-                        </span>
-                      </div>
-                      <p className="text-xs text-gray-500">{t.statFreeRemaining}</p>
-                    </div>
-                  </>
-                )}
-                <div className="hidden sm:block w-px h-8 bg-gray-200" />
-                <Link href={`/${locale}/status`} className="text-xs text-red-600 hover:text-red-700 font-medium">
-                  {t.statViewStatus} &rarr;
-                </Link>
-              </div>
-            </div>
-          </section>
-        )}
-
         {/* Pricing */}
         <section id="pricing" className="py-20 bg-gray-50">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
@@ -377,20 +492,17 @@ export default function Home() {
               <h2 className="text-3xl md:text-4xl font-bold mb-4">{t.pricingTitle}</h2>
               <p className="text-lg text-gray-500 max-w-2xl mx-auto">{t.pricingSubtitle}</p>
             </div>
-            <p className="text-center text-sm text-gray-500 mb-8">{t.planMinCommitment}</p>
-            <div className="grid md:grid-cols-2 lg:grid-cols-4 gap-6 max-w-6xl mx-auto">
+            <div className="grid md:grid-cols-2 lg:grid-cols-4 gap-6 max-w-6xl mx-auto mt-8">
               {pricingPlans.map((plan) => (
-                <div key={plan.name} className={`rounded-xl p-8 relative ${plan.highlight ? "bg-primary text-white ring-4 ring-red-200 scale-105" : plan.disabled ? "bg-gray-50 border border-gray-200 opacity-60" : "bg-white border border-gray-200"}`}>
+                <div key={plan.name} className={`rounded-xl p-8 relative flex flex-col ${plan.highlight ? "bg-primary text-white ring-4 ring-red-200 scale-105" : plan.disabled ? "bg-gray-50 border border-gray-200 opacity-60" : "bg-white border border-gray-200"}`}>
                   {plan.disabled && <span className="absolute top-3 right-3 bg-gray-200 text-gray-500 text-xs font-medium px-2 py-0.5 rounded-full">{t.planComingSoon}</span>}
                   <h3 className={`text-lg font-semibold mb-1 ${plan.highlight ? "text-red-100" : "text-gray-500"}`}>{plan.name}</h3>
-                  <div className="mb-2">
-                    <span className="text-4xl font-bold">{plan.price}</span>
-                    {plan.period && <span className={`text-sm ${plan.highlight ? "text-red-200" : "text-gray-400"}`}>{plan.period}</span>}
+                  <div className="mb-4">
+                    <span className={`text-4xl font-bold ${plan.highlight ? "text-white" : "text-gray-900"}`}>{plan.price}</span>
+                    {plan.period && <span className={`text-sm ml-1 ${plan.highlight ? "text-red-200" : "text-gray-400"}`}>{plan.period}</span>}
                   </div>
-                  <p className={`text-sm mb-1 ${plan.highlight ? "text-red-200" : "text-gray-400"}`}>{plan.description}</p>
-                  {plan.minCommitment && <p className={`text-sm mb-5 ${plan.highlight ? "text-red-200" : "text-gray-400"}`}>{t.planMinCommitment}</p>}
-                  {!plan.minCommitment && <div className="mb-6" />}
-                  <ul className="space-y-3 mb-8">
+                  <p className={`text-sm mb-6 ${plan.highlight ? "text-red-100" : "text-gray-500"}`}>{plan.description}</p>
+                  <ul className="space-y-3 mb-8 flex-1">
                     {plan.features.map((feature) => (
                       <li key={feature} className="flex items-start gap-2 text-sm">
                         <svg className={`w-5 h-5 shrink-0 mt-0.5 ${plan.highlight ? "text-red-200" : plan.disabled ? "text-gray-400" : "text-green-500"}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
@@ -404,11 +516,17 @@ export default function Home() {
                     disabled={plan.disabled}
                     onClick={async () => {
                       if (plan.disabled) return;
+                      const isChina = locale === "zh" || locale === "zh-TW";
+                      const isYeoso = typeof window !== "undefined" && window.location.hostname.includes("yeoso");
                       if (plan.plan === "enterprise") {
-                        window.location.href = locale === "en" ? "mailto:jay.lin@jytech.us?subject=AutoClaw Enterprise Plan Inquiry" : "tel:+8617318011997";
+                        window.location.href = isChina ? "tel:+8617318011997" : "mailto:jay.lin@jytech.us?subject=AutoClaw " + plan.name + " Plan Inquiry";
                       } else if (plan.plan === "starter") {
                         window.location.href = `/auth/login?returnTo=/${locale}/dashboard/reports`;
+                      } else if (isChina && isYeoso) {
+                        // WeChat Pay only available on yeoso.com
+                        window.location.href = `/${locale}/wechat-pay?plan=${plan.plan}`;
                       } else {
+                        // For non-Chinese users, use Stripe
                         try {
                           const res = await fetch("/api/checkout", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ plan: plan.plan }) });
                           const data = await res.json();
@@ -423,6 +541,7 @@ export default function Home() {
                 </div>
               ))}
             </div>
+            <p className="text-xs text-gray-400 text-center mt-12">*{t.smtpDisclaimer}</p>
           </div>
         </section>
 
@@ -437,7 +556,7 @@ export default function Home() {
               {locale === "en" ? (
                 <a href="mailto:jay.lin@jytech.us" className="text-red-400 hover:underline">jay.lin@jytech.us</a>
               ) : (
-                <a href="tel:+8617318011997" className="text-red-400 hover:underline">Helen Lan +86 17318011997</a>
+                <a href={`tel:+86${cnContact.phone}`} className="text-red-400 hover:underline">{cnContact.name} +86 {cnContact.phone}</a>
               )}
             </p>
           </div>
@@ -447,7 +566,7 @@ export default function Home() {
       {/* Footer */}
       <footer className="bg-slate-900 text-gray-400 border-t border-gray-800">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
-          <div className="grid md:grid-cols-3 gap-8">
+          <div className="grid md:grid-cols-4 gap-8">
             <div>
               <p className="text-xl font-bold text-white mb-2"><span className="text-red-400">Auto</span>Claw</p>
               <p className="text-sm leading-relaxed">{t.footerDesc}</p>
@@ -461,20 +580,31 @@ export default function Home() {
               </ul>
             </div>
             <div>
+              <p className="font-semibold text-white mb-3 text-sm">{t.footerResources || "Resources"}</p>
+              <ul className="space-y-2 text-sm">
+                <li><a href={`/${locale}/careers`} className="hover:text-white transition-colors">{t.footerCareers || "Career Opportunities"}</a></li>
+                <li><a href={`/${locale}/docs`} className="hover:text-white transition-colors">{t.footerDocs || "Documentation"}</a></li>
+                <li><a href={`/${locale}/status`} className="hover:text-white transition-colors">{t.footerStatus || "Status"}</a></li>
+              </ul>
+            </div>
+            <div>
               <p className="font-semibold text-white mb-3 text-sm">{t.footerContact}</p>
               <ul className="space-y-2 text-sm">
                 {locale === "en" ? (
                   <li><a href="mailto:jay.lin@jytech.us" className="hover:text-white transition-colors">jay.lin@jytech.us</a></li>
                 ) : (
-                  <li><a href="tel:+8617318011997" className="hover:text-white transition-colors">Helen Lan +86 17318011997</a></li>
+                  <li><a href={`tel:+86${cnContact.phone}`} className="hover:text-white transition-colors">{cnContact.name} +86 {cnContact.phone}</a></li>
                 )}
-                <li><a href="https://jytech.us" target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors">jytech.us</a></li>
-                <li><a href="https://xpilot.jytech.us/" target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors">xPilot — AI Social Media Copilot</a></li>
+                {siteLinks.map((link) => (
+                  <li key={link.href}><a href={link.href} target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors">{link.label}</a></li>
+                ))}
               </ul>
             </div>
           </div>
           <div className="border-t border-gray-800 mt-8 pt-8 text-center text-xs flex flex-col sm:flex-row items-center justify-center gap-2">
             <p>&copy; {new Date().getFullYear()} {t.footerRights}</p>
+            <span className="hidden sm:inline text-gray-600">|</span>
+            <a href={`/${locale}/terms`} className="hover:text-white transition-colors">{t.footerTerms}</a>
             <span className="hidden sm:inline text-gray-600">|</span>
             <a href={`/${locale}/privacy`} className="hover:text-white transition-colors">{t.footerPrivacy}</a>
             <span className="hidden sm:inline text-gray-600">|</span>

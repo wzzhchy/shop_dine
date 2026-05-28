@@ -22,8 +22,27 @@ export type AuditAction =
   | "org.delete"
   | "apikey.upsert"
   | "apikey.delete"
+  | "apikey.reveal"
   | "platform_apikey.create"
-  | "platform_apikey.revoke";
+  | "platform_apikey.revoke"
+  | "org_apikey.upsert"
+  | "org_apikey.reveal"
+  | "org_apikey.delete"
+  | "project.set_role"
+  | "recruiting.create_candidate"
+  | "recruiting.update_candidate"
+  | "recruiting.move_candidate"
+  | "recruiting.delete_candidate"
+  | "recruiting.create_position"
+  | "recruiting.update_position"
+  | "recruiting.delete_position"
+  | "recruiting.create_interview"
+  | "recruiting.update_interview"
+  | "recruiting.delete_interview"
+  | "google_ads.create_campaign"
+  | "google_ads.topup"
+  | "google_ads.reserve"
+  | "google_ads.release";
 
 interface AuditLogParams {
   userId: number | null;

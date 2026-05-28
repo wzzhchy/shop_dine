@@ -5,8 +5,19 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { getDictionary, type Locale } from "@/lib/i18n";
-import LanguageSwitcher from "@/components/LanguageSwitcher";
-import UserPlanBadge from "@/components/UserPlanBadge";
+import DashboardShell from "@/components/DashboardShell";
+
+interface Payment {
+  order_no: string;
+  transaction_id: string | null;
+  payment_method: string;
+  amount: number;
+  currency: string;
+  status: string;
+  plan: string | null;
+  paid_at: string | null;
+  created_at: string;
+}
 
 interface Invoice {
   id: string;
@@ -81,14 +92,14 @@ const MODEL_PRICING: Record<string, [number, number]> = {
   "anthropic/claude-opus-4": [75, 375],
   "openai/gpt-4o": [12.5, 50],
   "openai/gpt-4o-mini": [0.75, 3],
+  "openai/gpt-oss-120b": [0.30, 0.30],
   // Open models — compute cost only
-  "meta/llama-3.3-70b-instruct": [0.20, 0.20],
-  "llama-3.1-nemotron-nano-8b-v1": [0.10, 0.10],
-  "llama3.1-8b": [0.05, 0.05],
-  "gpt-oss-120b": [0.30, 0.30],
-  "qwen2.5:3b": [0.05, 0.05],
-  "qwen2.5:7b": [0.10, 0.10],
-  "gemini-2.0-flash": [0.05, 0.05],
+  "meta/llama-3.3-70b": [0.20, 0.20],
+  "meta/llama-3.1-8b": [0.05, 0.05],
+  "alibaba/qwen-3-235b": [0.15, 0.15],
+  "alibaba/qwen-2.5-3b": [0.05, 0.05],
+  "alibaba/qwen-2.5-7b": [0.10, 0.10],
+  "google/gemini-2.0-flash": [0.05, 0.05],
 };
 
 function estimateCost(model: string, promptTokens: number, completionTokens: number): number {
@@ -103,7 +114,12 @@ function formatCost(cost: number): string {
   return `$${cost.toFixed(2)}`;
 }
 
-function statusBadge(status: string | null) {
+const BILLING_STATUS_LABELS: Record<string, Record<string, string>> = {
+  en: { paid: "Paid", open: "Open", active: "Active", draft: "Draft", void: "Void", uncollectible: "Uncollectible", past_due: "Past Due", canceled: "Canceled", trialing: "Trial", paused: "Paused", unknown: "Unknown" },
+  zh: { paid: "已支付", open: "待支付", active: "生效中", draft: "草稿", void: "已作废", uncollectible: "无法收回", past_due: "逾期", canceled: "已取消", trialing: "试用中", paused: "已暂停", unknown: "未知" },
+};
+
+function statusBadge(status: string | null, locale = "en") {
   const colors: Record<string, string> = {
     paid: "bg-green-100 text-green-700",
     open: "bg-yellow-100 text-yellow-700",
@@ -117,9 +133,10 @@ function statusBadge(status: string | null) {
     paused: "bg-yellow-100 text-yellow-700",
   };
   const s = status || "unknown";
+  const label = BILLING_STATUS_LABELS[locale]?.[s] || BILLING_STATUS_LABELS.en[s] || s;
   return (
     <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${colors[s] || "bg-gray-100 text-gray-600"}`}>
-      {s}
+      {label}
     </span>
   );
 }
@@ -140,8 +157,15 @@ export default function BillingPage() {
   const [tokenSummary, setTokenSummary] = useState<TokenSummary | null>(null);
   const [tokenByModel, setTokenByModel] = useState<TokenByModel[]>([]);
   const [tokenByDate, setTokenByDate] = useState<TokenByDate[]>([]);
-  const [upgrading, setUpgrading] = useState<string | null>(null);
+  // const [upgrading, setUpgrading] = useState<string | null>(null);
   const [apiKeys, setApiKeys] = useState<{ service: string; masked_key: string }[]>([]);
+  const [budgetLimit, setBudgetLimit] = useState<string>("");
+  const [totalBudgetLimit, setTotalBudgetLimit] = useState<string>("");
+  const [alertThresholds, setAlertThresholds] = useState<boolean[]>([false, true, true]); // 50%, 80%, 100%
+  const [autoPause, setAutoPause] = useState(true);
+  const [payments, setPayments] = useState<Payment[]>([]);
+  const [budgetSaving, setBudgetSaving] = useState(false);
+  const [budgetMsg, setBudgetMsg] = useState("");
 
   useEffect(() => {
     if (!user) return;
@@ -149,8 +173,11 @@ export default function BillingPage() {
     const fetchBilling = fetch("/api/invoices").then((r) => r.json()).catch(() => ({}));
     const fetchTokens = fetch("/api/token-usage").then((r) => r.json()).catch(() => ({}));
     const fetchKeys = fetch("/api/api-keys").then((r) => r.json()).catch(() => ({}));
-    Promise.all([fetchBilling, fetchTokens, fetchKeys])
-      .then(([billingData, tokenData, keyData]) => {
+    const fetchBudget = fetch("/api/budget").then((r) => r.json()).catch(() => ({}));
+    const fetchPayments = fetch("/api/payments").then((r) => r.json()).catch(() => ({}));
+    Promise.all([fetchBilling, fetchTokens, fetchKeys, fetchBudget, fetchPayments])
+      .then(([billingData, tokenData, keyData, budgetData, paymentData]) => {
+        setPayments(paymentData.payments || []);
         setInvoices(billingData.invoices || []);
         setSubscriptions(billingData.subscriptions || []);
         if (billingData.userPlan) setUserPlan(billingData.userPlan);
@@ -158,6 +185,10 @@ export default function BillingPage() {
         setTokenByModel(tokenData.byModel || []);
         setApiKeys(keyData.keys || []);
         setTokenByDate(tokenData.byDate || []);
+        if (budgetData.monthly_limit != null) setBudgetLimit(String(budgetData.monthly_limit));
+        if (budgetData.total_limit != null) setTotalBudgetLimit(String(budgetData.total_limit));
+        if (budgetData.alert_thresholds) setAlertThresholds([50, 80, 100].map((v) => budgetData.alert_thresholds.includes(v)));
+        if (budgetData.auto_pause != null) setAutoPause(budgetData.auto_pause);
       })
       .finally(() => setLoading(false));
   }, [user]);
@@ -175,40 +206,16 @@ export default function BillingPage() {
       <div className="min-h-screen flex items-center justify-center bg-gray-50">
         <div className="text-center">
           <h1 className="text-2xl font-bold mb-4">{td.signInDashboard}</h1>
-          <a href={`/auth/login?returnTo=/${locale}/dashboard/reports`} className="bg-red-600 hover:bg-red-700 text-white px-6 py-3 rounded-lg font-medium transition-colors">{tc.logIn}</a>
+          <a href={`/auth/login?returnTo=/${locale}/dashboard/reports`} className="bg-red-800 hover:bg-red-900 text-white px-6 py-3 rounded-lg font-medium transition-colors">{tc.logIn}</a>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen bg-gray-50 flex flex-col">
-      <header className="bg-white border-b border-gray-200">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 py-4 flex items-center justify-between">
-          <Link href={`/${locale}`} className="text-2xl font-bold tracking-tight flex items-center gap-2">
-            <img src="/logo.svg" alt="AutoClaw" className="w-9 h-9" />
-            <span><span className="text-red-600">Auto</span>Claw</span>
-          </Link>
-          <div className="flex items-center gap-4">
-            <LanguageSwitcher locale={locale} />
-            <span className="text-sm text-gray-600 hidden sm:flex items-center gap-1.5">{user.email} <UserPlanBadge /></span>
-            <a href="/auth/logout" className="text-sm text-gray-500 hover:text-gray-700 transition-colors">{tc.logOut}</a>
-          </div>
-        </div>
-      </header>
-
-      <main className="max-w-5xl mx-auto px-4 sm:px-6 py-6 flex-1 w-full">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-6">
-          <h1 className="text-2xl font-bold">{tc.billing}</h1>
-          <div className="flex gap-1 bg-gray-100 rounded-lg p-1 overflow-x-auto">
-            <Link href={`/${locale}/dashboard/chat`} className="px-3 sm:px-4 py-2 rounded-md text-xs sm:text-sm font-medium text-gray-500 hover:text-gray-700 transition-colors whitespace-nowrap">{tc.chat}</Link>
-            <Link href={`/${locale}/dashboard/agents`} className="px-3 sm:px-4 py-2 rounded-md text-xs sm:text-sm font-medium text-gray-500 hover:text-gray-700 transition-colors whitespace-nowrap">{tc.agents}</Link>
-            <Link href={`/${locale}/dashboard/reports`} className="px-3 sm:px-4 py-2 rounded-md text-xs sm:text-sm font-medium text-gray-500 hover:text-gray-700 transition-colors whitespace-nowrap">{tc.reports}</Link>
-            <span className="px-3 sm:px-4 py-2 rounded-md text-xs sm:text-sm font-medium bg-white text-gray-900 shadow-sm whitespace-nowrap">{tc.billing}</span>
-            <Link href={`/${locale}/dashboard/settings`} className="px-3 sm:px-4 py-2 rounded-md text-xs sm:text-sm font-medium text-gray-500 hover:text-gray-700 transition-colors whitespace-nowrap">{tc.settings}</Link>
-            <Link href={`/${locale}/dashboard/docs`} className="px-3 sm:px-4 py-2 rounded-md text-xs sm:text-sm font-medium text-gray-500 hover:text-gray-700 transition-colors whitespace-nowrap">{tc.docs}</Link>
-          </div>
-        </div>
+    <DashboardShell user={user}>
+      <div className="px-4 sm:px-6 py-6 w-full">
+        <h1 className="text-2xl font-bold mb-6">{tc.billing}</h1>
 
         {loading ? (
           <p className="text-gray-500">{tc.loading}</p>
@@ -259,7 +266,7 @@ export default function BillingPage() {
                 },
               ];
               const currentPlan = plans.find((p) => p.key === userPlan) || plans[0];
-              const otherPlans = plans.filter((p) => p.key !== userPlan);
+              // const otherPlans = plans.filter((p) => p.key !== userPlan);
 
               return (
                 <>
@@ -275,9 +282,7 @@ export default function BillingPage() {
                           </div>
                           <p className="text-sm text-gray-500">{currentPlan.desc}</p>
                         </div>
-                        <div className="text-right">
-                          <p className="text-2xl font-bold">{currentPlan.price}{currentPlan.key !== "starter" && currentPlan.key !== "enterprise" ? td.billingCycleMonthly : ""}</p>
-                        </div>
+                        {/* Price hidden */}
                       </div>
                       <div className="flex flex-wrap gap-2">
                         {currentPlan.features.map((feat, i) => (
@@ -311,66 +316,7 @@ export default function BillingPage() {
                     </div>
                   </section>
 
-                  {/* Available Plans */}
-                  <section className="mb-8">
-                    <h2 className="text-lg font-semibold mb-4">{td.availablePlans}</h2>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                      {otherPlans.map((plan) => {
-                        const planOrder = ["starter", "growth", "scale", "enterprise"];
-                        const isUpgrade = planOrder.indexOf(plan.key) > planOrder.indexOf(userPlan);
-                        return (
-                          <div key={plan.key} className={`bg-white rounded-lg border ${plan.color} p-5 flex flex-col`}>
-                            <div className="mb-3">
-                              <h3 className="font-semibold text-lg">{plan.name}</h3>
-                              <p className="text-xl font-bold mt-1">{plan.price}{plan.key !== "starter" && plan.key !== "enterprise" ? td.billingCycleMonthly : ""}</p>
-                              <p className="text-xs text-gray-500 mt-1">{plan.desc}</p>
-                            </div>
-                            <ul className="space-y-1.5 mb-4 flex-1">
-                              {plan.features.map((feat, i) => (
-                                <li key={i} className="flex items-start gap-1.5 text-xs text-gray-600">
-                                  <svg className="w-3.5 h-3.5 text-green-500 mt-0.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" /></svg>
-                                  {feat}
-                                </li>
-                              ))}
-                            </ul>
-                            {isUpgrade && plan.key !== "enterprise" && (
-                              <button
-                                onClick={async () => {
-                                  setUpgrading(plan.key);
-                                  try {
-                                    const res = await fetch("/api/checkout", {
-                                      method: "POST",
-                                      headers: { "Content-Type": "application/json" },
-                                      body: JSON.stringify({ plan: plan.key }),
-                                    });
-                                    const data = await res.json();
-                                    if (data.url) window.location.href = data.url;
-                                  } finally {
-                                    setUpgrading(null);
-                                  }
-                                }}
-                                disabled={upgrading === plan.key}
-                                className="w-full bg-red-600 hover:bg-red-700 text-white py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer disabled:opacity-50"
-                              >
-                                {upgrading === plan.key ? "..." : td.upgradeTo}
-                              </button>
-                            )}
-                            {isUpgrade && plan.key === "enterprise" && (
-                              <a
-                                href={`mailto:support@autoclaw.ai?subject=Enterprise Plan Inquiry`}
-                                className="w-full block text-center bg-gray-900 hover:bg-gray-800 text-white py-2 rounded-lg text-sm font-medium transition-colors"
-                              >
-                                {td.contactSales}
-                              </a>
-                            )}
-                            {!isUpgrade && (
-                              <p className="text-xs text-center text-gray-400 py-2">{plan.name}</p>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </section>
+                  {/* Available Plans — hidden */}
                 </>
               );
             })()}
@@ -385,6 +331,7 @@ export default function BillingPage() {
                     { service: "openai", name: "OpenAI" },
                     { service: "anthropic", name: "Anthropic" },
                     { service: "google", name: "Google Gemini" },
+                    { service: "alibaba", name: "Alibaba Qwen" },
                     { service: "vercel", name: "Vercel AI Gateway" },
                     { service: "clawhub", name: "ClawHub" },
                     { service: "twitter", name: "X (Twitter)", multi: ["twitter_api_key", "twitter_api_secret", "twitter_access_token", "twitter_access_token_secret"] },
@@ -403,6 +350,196 @@ export default function BillingPage() {
                 <Link href={`/${locale}/dashboard/settings`} className="text-sm text-red-600 hover:text-red-700 font-medium">
                   {td.byokManageKeys} →
                 </Link>
+              </div>
+            </section>
+
+            {/* Budget Controls Section */}
+            <section className="mb-8">
+              <h2 className="text-lg font-semibold mb-4">{td.budgetTitle}</h2>
+              <div className="bg-white rounded-lg border border-gray-200 p-6">
+                <p className="text-sm text-gray-500 mb-5">{td.budgetDesc}</p>
+
+                {/* Budget overview bar */}
+                {(() => {
+                  const totalCost = tokenByModel.reduce((sum, row) => sum + estimateCost(row.model, Number(row.prompt_tokens), Number(row.completion_tokens)), 0);
+                  const limit = budgetLimit ? parseFloat(budgetLimit) : 0;
+                  const pct = limit > 0 ? Math.min((totalCost / limit) * 100, 100) : 0;
+                  const barColor = !limit ? "bg-gray-200" : pct >= 100 ? "bg-red-500" : pct >= 80 ? "bg-amber-500" : "bg-emerald-500";
+                  const statusLabel = !limit ? td.noBudgetSet : pct >= 100 ? td.budgetExceeded : pct >= 80 ? td.budgetWarning : td.budgetHealthy;
+                  const statusColor = !limit ? "text-gray-400" : pct >= 100 ? "text-red-600" : pct >= 80 ? "text-amber-600" : "text-emerald-600";
+
+                  return (
+                    <div className="mb-6 p-4 bg-gray-50 rounded-lg border border-gray-100">
+                      <div className="flex items-center justify-between mb-2">
+                        <div className="flex items-center gap-2">
+                          <span className={`text-sm font-medium ${statusColor}`}>{statusLabel}</span>
+                        </div>
+                        <span className="text-xs text-gray-400">{td.budgetReset}</span>
+                      </div>
+                      <div className="flex items-end justify-between mb-2">
+                        <div>
+                          <span className="text-2xl font-bold">{formatCost(totalCost)}</span>
+                          {limit > 0 && <span className="text-sm text-gray-400 ml-1">/ ${limit.toFixed(2)}</span>}
+                        </div>
+                        {limit > 0 && (
+                          <span className="text-sm text-gray-500">{td.budgetRemaining}: {formatCost(Math.max(limit - totalCost, 0))}</span>
+                        )}
+                      </div>
+                      <div className="w-full bg-gray-200 rounded-full h-3">
+                        <div className={`${barColor} h-3 rounded-full transition-all`} style={{ width: `${limit > 0 ? pct : 0}%` }} />
+                      </div>
+                      {limit > 0 && (
+                        <p className="text-xs text-gray-400 mt-1 text-right">{pct.toFixed(1)}% {td.budgetUsed}</p>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* Total budget bar */}
+                {(() => {
+                  const totalCost = tokenByModel.reduce((sum, row) => sum + estimateCost(row.model, Number(row.prompt_tokens), Number(row.completion_tokens)), 0);
+                  const totalCap = totalBudgetLimit ? parseFloat(totalBudgetLimit) : 0;
+                  const totalPct = totalCap > 0 ? Math.min((totalCost / totalCap) * 100, 100) : 0;
+                  const totalBarColor = !totalCap ? "bg-gray-200" : totalPct >= 100 ? "bg-red-500" : totalPct >= 80 ? "bg-amber-500" : "bg-blue-500";
+
+                  return totalCap > 0 ? (
+                    <div className="mb-6 p-4 bg-blue-50/50 rounded-lg border border-blue-100">
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-sm font-medium text-blue-700">{td.totalBudget}</span>
+                        <span className="text-xs text-gray-400">{td.totalSpend}</span>
+                      </div>
+                      <div className="flex items-end justify-between mb-2">
+                        <div>
+                          <span className="text-2xl font-bold">{formatCost(totalCost)}</span>
+                          <span className="text-sm text-gray-400 ml-1">/ ${totalCap.toFixed(2)}</span>
+                        </div>
+                        <span className="text-sm text-gray-500">{td.budgetRemaining}: {formatCost(Math.max(totalCap - totalCost, 0))}</span>
+                      </div>
+                      <div className="w-full bg-blue-100 rounded-full h-3">
+                        <div className={`${totalBarColor} h-3 rounded-full transition-all`} style={{ width: `${totalPct}%` }} />
+                      </div>
+                      <p className="text-xs text-gray-400 mt-1 text-right">{totalPct.toFixed(1)}% {td.budgetUsed}</p>
+                      {totalPct >= 100 && (
+                        <p className="text-xs text-red-600 font-medium mt-2">{td.totalBudgetExceeded}</p>
+                      )}
+                    </div>
+                  ) : null;
+                })()}
+
+                {/* Budget limit inputs */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1.5">{td.monthlyBudget}</label>
+                    <div className="relative">
+                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 text-sm">$</span>
+                      <input
+                        type="number"
+                        min="0"
+                        step="10"
+                        value={budgetLimit}
+                        onChange={(e) => setBudgetLimit(e.target.value)}
+                        placeholder={td.budgetPlaceholder}
+                        className="w-full border border-gray-300 rounded-lg pl-7 pr-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-transparent"
+                      />
+                    </div>
+                    <p className="text-xs text-gray-400 mt-1">{!budgetLimit ? td.budgetUnlimited : `$${parseFloat(budgetLimit || "0").toFixed(2)} / ${td.billingCycleMonthly.replace("/", "")}`}</p>
+                  </div>
+
+                  {/* Total budget input */}
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1.5">{td.totalBudget}</label>
+                    <div className="relative">
+                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 text-sm">$</span>
+                      <input
+                        type="number"
+                        min="0"
+                        step="100"
+                        value={totalBudgetLimit}
+                        onChange={(e) => setTotalBudgetLimit(e.target.value)}
+                        placeholder={td.totalBudgetPlaceholder}
+                        className="w-full border border-gray-300 rounded-lg pl-7 pr-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-transparent"
+                      />
+                    </div>
+                    <p className="text-xs text-gray-400 mt-1">{!totalBudgetLimit ? td.totalBudgetUnlimited : td.totalBudgetDesc}</p>
+                  </div>
+                </div>
+
+                {/* Alert thresholds */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 mt-6">
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1.5">{td.alertThresholds}</label>
+                    <p className="text-xs text-gray-400 mb-2">{td.alertDesc}</p>
+                    <div className="flex flex-col gap-2">
+                      {[50, 80, 100].map((pct, i) => (
+                        <label key={pct} className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={alertThresholds[i]}
+                            onChange={() => {
+                              const next = [...alertThresholds];
+                              next[i] = !next[i];
+                              setAlertThresholds(next);
+                            }}
+                            className="rounded border-gray-300 text-red-600 focus:ring-red-500"
+                          />
+                          <span className="text-sm text-gray-600">{td.alertAt} {pct}%</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Auto-pause toggle */}
+                <div className="mt-6 pt-5 border-t border-gray-100">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <h4 className="text-sm font-medium text-gray-700">{td.autoPause}</h4>
+                      <p className="text-xs text-gray-400 mt-0.5">{td.autoPauseDesc}</p>
+                    </div>
+                    <button
+                      onClick={() => setAutoPause(!autoPause)}
+                      className={`relative shrink-0 inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${autoPause ? "bg-red-600" : "bg-gray-300"}`}
+                    >
+                      <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${autoPause ? "translate-x-6" : "translate-x-1"}`} />
+                    </button>
+                  </div>
+                  <p className={`text-xs mt-2 ${autoPause ? "text-red-600" : "text-gray-400"}`}>
+                    {autoPause ? td.autoPauseEnabled : td.autoPauseDisabled}
+                  </p>
+                </div>
+
+                {/* Save button */}
+                <div className="mt-5 flex items-center gap-3">
+                  <button
+                    onClick={async () => {
+                      setBudgetSaving(true);
+                      setBudgetMsg("");
+                      try {
+                        await fetch("/api/budget", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            monthly_limit: budgetLimit ? parseFloat(budgetLimit) : null,
+                            total_limit: totalBudgetLimit ? parseFloat(totalBudgetLimit) : null,
+                            alert_thresholds: [50, 80, 100].filter((_, i) => alertThresholds[i]),
+                            auto_pause: autoPause,
+                          }),
+                        });
+                        setBudgetMsg(td.budgetSaved);
+                        setTimeout(() => setBudgetMsg(""), 3000);
+                      } catch {
+                        setBudgetMsg("Error");
+                      } finally {
+                        setBudgetSaving(false);
+                      }
+                    }}
+                    disabled={budgetSaving}
+                    className="bg-red-800 hover:bg-red-900 disabled:opacity-50 text-white px-5 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer"
+                  >
+                    {budgetSaving ? "..." : td.saveBudget}
+                  </button>
+                  {budgetMsg && <span className="text-sm text-green-600">{budgetMsg}</span>}
+                </div>
               </div>
             </section>
 
@@ -540,7 +677,7 @@ export default function BillingPage() {
                       <div className="flex items-center justify-between mb-3">
                         <div className="flex items-center gap-3">
                           <h3 className="font-semibold">{sub.amount ? `${formatCurrency(sub.amount, "usd")}/${sub.interval}` : td.customPlan}</h3>
-                          {statusBadge(sub.status)}
+                          {statusBadge(sub.status, locale)}
                         </div>
                         {sub.cancel_at_period_end && <span className="text-xs text-red-500 font-medium">{td.cancelsAtEnd}</span>}
                       </div>
@@ -550,6 +687,47 @@ export default function BillingPage() {
                 </div>
               )}
             </section>
+
+            {/* Payment History */}
+            {payments.length > 0 && (
+              <section className="mb-8">
+                <h2 className="text-lg font-semibold mb-4">{locale === "zh" || locale === "zh-TW" ? "购买记录" : "Payment History"}</h2>
+                <div className="bg-white rounded-lg border border-gray-200 overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr className="bg-gray-50 border-b border-gray-200">
+                          <th className="text-left px-4 py-3 font-medium text-gray-600">{locale === "zh" || locale === "zh-TW" ? "订单号" : "Order"}</th>
+                          <th className="text-left px-4 py-3 font-medium text-gray-600">{locale === "zh" || locale === "zh-TW" ? "方案" : "Plan"}</th>
+                          <th className="text-left px-4 py-3 font-medium text-gray-600">{td.amount}</th>
+                          <th className="text-left px-4 py-3 font-medium text-gray-600">{locale === "zh" || locale === "zh-TW" ? "支付方式" : "Method"}</th>
+                          <th className="text-left px-4 py-3 font-medium text-gray-600">{td.status}</th>
+                          <th className="text-left px-4 py-3 font-medium text-gray-600">{td.date}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {payments.map((p) => (
+                          <tr key={p.order_no} className="border-b border-gray-100 last:border-0">
+                            <td className="px-4 py-3 font-mono text-xs">{p.order_no}</td>
+                            <td className="px-4 py-3 capitalize">{p.plan || "—"}</td>
+                            <td className="px-4 py-3 font-medium">
+                              {p.currency === "CNY" ? `¥${(p.amount / 100).toFixed(2)}` : formatCurrency(p.amount, p.currency)}
+                            </td>
+                            <td className="px-4 py-3">
+                              {p.payment_method === "wechat_pay" ? "WeChat Pay" : p.payment_method === "stripe" ? "Stripe" : p.payment_method}
+                            </td>
+                            <td className="px-4 py-3">{statusBadge(p.status, locale)}</td>
+                            <td className="px-4 py-3 text-gray-600">
+                              {p.paid_at ? new Date(p.paid_at).toLocaleDateString() : new Date(p.created_at).toLocaleDateString()}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </section>
+            )}
 
             {/* Invoices */}
             <section>
@@ -580,7 +758,7 @@ export default function BillingPage() {
                             </td>
                             <td className="px-4 py-3 text-gray-600">{formatDate(inv.created)}</td>
                             <td className="px-4 py-3 font-medium">{formatCurrency(inv.amount_due, inv.currency)}</td>
-                            <td className="px-4 py-3">{statusBadge(inv.status)}</td>
+                            <td className="px-4 py-3">{statusBadge(inv.status, locale)}</td>
                             <td className="px-4 py-3 text-right space-x-2">
                               {inv.hosted_invoice_url && <a href={inv.hosted_invoice_url} target="_blank" rel="noopener noreferrer" className="text-red-600 hover:underline">{td.view}</a>}
                               {inv.invoice_pdf && <a href={inv.invoice_pdf} target="_blank" rel="noopener noreferrer" className="text-red-600 hover:underline">{td.pdf}</a>}
@@ -595,7 +773,7 @@ export default function BillingPage() {
             </section>
           </>
         )}
-      </main>
-    </div>
+      </div>
+    </DashboardShell>
   );
 }

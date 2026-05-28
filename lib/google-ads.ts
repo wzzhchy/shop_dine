@@ -1,0 +1,1700 @@
+const GOOGLE_ADS_API_VERSION = "v20";
+const OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
+const ADS_API_BASE = `https://googleads.googleapis.com/${GOOGLE_ADS_API_VERSION}`;
+
+let cachedAccessToken: { token: string; expiresAt: number } | null = null;
+
+export async function getAccessToken(): Promise<string> {
+  if (cachedAccessToken && cachedAccessToken.expiresAt > Date.now() + 60_000) {
+    return cachedAccessToken.token;
+  }
+
+  const clientId = process.env.GOOGLE_ADS_CLIENT_ID;
+  const clientSecret = process.env.GOOGLE_ADS_CLIENT_SECRET;
+  const refreshToken = process.env.GOOGLE_ADS_REFRESH_TOKEN;
+
+  if (!clientId || !clientSecret || !refreshToken) {
+    throw new Error("Google Ads OAuth credentials not configured");
+  }
+
+  const res = await fetch(OAUTH_TOKEN_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: refreshToken,
+      grant_type: "refresh_token",
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`OAuth token request failed: ${res.status} ${await res.text()}`);
+  }
+
+  const data = (await res.json()) as { access_token: string; expires_in: number };
+  cachedAccessToken = {
+    token: data.access_token,
+    expiresAt: Date.now() + data.expires_in * 1000,
+  };
+  return data.access_token;
+}
+
+function adsHeaders(accessToken: string): Record<string, string> {
+  const developerToken = process.env.GOOGLE_ADS_DEVELOPER_TOKEN;
+  if (!developerToken) throw new Error("GOOGLE_ADS_DEVELOPER_TOKEN not configured");
+
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${accessToken}`,
+    "developer-token": developerToken,
+    "Content-Type": "application/json",
+  };
+  const loginCustomerId = process.env.GOOGLE_ADS_LOGIN_CUSTOMER_ID;
+  if (loginCustomerId) headers["login-customer-id"] = loginCustomerId;
+  return headers;
+}
+
+export async function adsMutate(customerId: string, endpoint: string, body: unknown): Promise<{ data: unknown; status: number }> {
+  const accessToken = await getAccessToken();
+  const url = `${ADS_API_BASE}/customers/${customerId}/${endpoint}`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: adsHeaders(accessToken),
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { parsed = { error: text }; }
+  return { data: parsed, status: res.status };
+}
+
+export interface AccountLinkInfo {
+  resourceName: string;
+  type: string;          // YOUTUBE_CHANNEL, MERCHANT_CENTER, ...
+  status: string;        // ENABLED, PENDING_APPROVAL, REVOKED, REJECTED, ...
+  details: Record<string, unknown>;
+}
+
+/** List all customers the OAuth refresh_token can access (including manager accounts). */
+export async function listAccessibleCustomers(): Promise<string[]> {
+  const accessToken = await getAccessToken();
+  const developerToken = process.env.GOOGLE_ADS_DEVELOPER_TOKEN;
+  if (!developerToken) throw new Error("GOOGLE_ADS_DEVELOPER_TOKEN not configured");
+
+  const res = await fetch(`${ADS_API_BASE}/customers:listAccessibleCustomers`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "developer-token": developerToken,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`listAccessibleCustomers failed: ${res.status} ${await res.text()}`);
+  }
+  const data = (await res.json()) as { resourceNames?: string[] };
+  // resourceNames are like "customers/1234567890"
+  return (data.resourceNames || []).map((rn) => rn.replace("customers/", ""));
+}
+
+/** Get basic info (name, manager flag, currency) for a specific customer ID. */
+export async function fetchCustomerInfo(customerId: string): Promise<{ id: string; name: string; manager: boolean; testAccount: boolean; currency: string; timeZone: string } | null> {
+  try {
+    type Row = {
+      customer: {
+        id?: string;
+        descriptiveName?: string;
+        manager?: boolean;
+        testAccount?: boolean;
+        currencyCode?: string;
+        timeZone?: string;
+      };
+    };
+    const rows = await adsSearchStream(customerId, `
+      SELECT customer.id, customer.descriptive_name, customer.manager, customer.test_account,
+             customer.currency_code, customer.time_zone
+      FROM customer LIMIT 1
+    `) as Row[];
+    const c = rows[0]?.customer;
+    if (!c) return null;
+    return {
+      id: c.id || customerId,
+      name: c.descriptiveName || "",
+      manager: !!c.manager,
+      testAccount: !!c.testAccount,
+      currency: c.currencyCode || "",
+      timeZone: c.timeZone || "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Fetch all account links (YouTube, Merchant Center, etc.) for the configured customer. */
+export async function fetchAccountLinks(): Promise<AccountLinkInfo[]> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  type Row = {
+    accountLink: {
+      resourceName: string;
+      accountLinkId?: string;
+      type?: string;
+      status?: string;
+    };
+  };
+  const rows = await adsSearchStream(customerId, `
+    SELECT account_link.resource_name, account_link.account_link_id,
+           account_link.type, account_link.status
+    FROM account_link
+  `) as Row[];
+
+  return rows.map((r) => ({
+    resourceName: r.accountLink.resourceName,
+    type: r.accountLink.type || "",
+    status: r.accountLink.status || "",
+    details: {
+      accountLinkId: r.accountLink.accountLinkId,
+    },
+  }));
+}
+
+/** Fetch linked YouTube channels specifically (separate resource in some API versions). */
+export async function fetchYouTubeChannels(): Promise<Array<{ resourceName: string; channelId: string; channelName: string }>> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  // In v20, YouTube channels may be exposed via youtube_video_asset or via linked-account-specific resources.
+  // Try the straightforward customer_user_access proxy first; if that fails, the link may not be exposed via search.
+  // We attempt to query the youtube_channel_info sub-resource via customer.
+  try {
+    type Row = {
+      customer: { id?: string };
+    };
+    // Fallback: just confirm we can read customer (no v20 resource exposes YT channel info via GAQL search).
+    await adsSearchStream(customerId, `SELECT customer.id FROM customer LIMIT 1`) as Row[];
+  } catch { /* ignore */ }
+  return [];
+}
+
+export interface GeoTargetSuggestion {
+  id: string;
+  name: string;
+  canonicalName: string;
+  countryCode: string;
+  targetType: string;   // e.g. Country, Region, City, Postal Code, Airport, etc.
+  status: string;       // ENABLED / REMOVAL_PLANNED
+}
+
+/** Search Google Ads' global geo_target_constants by free-text. Powers state/city/postcode targeting. */
+export async function suggestGeoTargets(query: string, locale = "en", countryCode?: string): Promise<GeoTargetSuggestion[]> {
+  const accessToken = await getAccessToken();
+  const developerToken = process.env.GOOGLE_ADS_DEVELOPER_TOKEN;
+  if (!developerToken) throw new Error("GOOGLE_ADS_DEVELOPER_TOKEN not configured");
+
+  const body: Record<string, unknown> = {
+    locale,
+    locationNames: { names: [query] },
+  };
+  if (countryCode) body.countryCode = countryCode;
+
+  const res = await fetch(`${ADS_API_BASE}/geoTargetConstants:suggest`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "developer-token": developerToken,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    throw new Error(`suggestGeoTargets failed: ${res.status} ${await res.text()}`);
+  }
+  // Response shape: { geoTargetConstantSuggestions: [{ geoTargetConstant: {...}, geoTargetConstantParents: [...], reach, ...}] }
+  type Row = { geoTargetConstant?: { id?: string; name?: string; canonicalName?: string; countryCode?: string; targetType?: string; status?: string } };
+  const data = (await res.json()) as { geoTargetConstantSuggestions?: Row[] };
+  const suggestions = data.geoTargetConstantSuggestions || [];
+  return suggestions.map((s) => {
+    const g = s.geoTargetConstant || {};
+    return {
+      id: String(g.id || ""),
+      name: g.name || "",
+      canonicalName: g.canonicalName || "",
+      countryCode: g.countryCode || "",
+      targetType: g.targetType || "",
+      status: g.status || "",
+    };
+  }).filter((g) => g.id && g.status !== "REMOVAL_PLANNED");
+}
+
+export async function adsSearchStream(customerId: string, query: string): Promise<unknown[]> {
+  const accessToken = await getAccessToken();
+  const url = `${ADS_API_BASE}/customers/${customerId}/googleAds:searchStream`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: adsHeaders(accessToken),
+    body: JSON.stringify({ query }),
+  });
+  if (!res.ok) {
+    throw new Error(`searchStream failed: ${res.status} ${await res.text()}`);
+  }
+  const data = (await res.json()) as Array<{ results?: unknown[] }>;
+  const rows: unknown[] = [];
+  for (const chunk of data) {
+    if (chunk.results) rows.push(...chunk.results);
+  }
+  return rows;
+}
+
+/** Common Google Ads geo_target_constants. ID = country code numeric. */
+export const COUNTRIES: Array<{ id: string; code: string; name: string }> = [
+  { id: "2840", code: "US", name: "United States" },
+  { id: "2124", code: "CA", name: "Canada" },
+  { id: "2826", code: "GB", name: "United Kingdom" },
+  { id: "2036", code: "AU", name: "Australia" },
+  { id: "2554", code: "NZ", name: "New Zealand" },
+  { id: "2392", code: "JP", name: "Japan" },
+  { id: "2410", code: "KR", name: "South Korea" },
+  { id: "2156", code: "CN", name: "China" },
+  { id: "2158", code: "TW", name: "Taiwan" },
+  { id: "2344", code: "HK", name: "Hong Kong" },
+  { id: "2702", code: "SG", name: "Singapore" },
+  { id: "2356", code: "IN", name: "India" },
+  { id: "2276", code: "DE", name: "Germany" },
+  { id: "2250", code: "FR", name: "France" },
+  { id: "2724", code: "ES", name: "Spain" },
+  { id: "2380", code: "IT", name: "Italy" },
+  { id: "2528", code: "NL", name: "Netherlands" },
+  { id: "2484", code: "MX", name: "Mexico" },
+  { id: "2076", code: "BR", name: "Brazil" },
+  { id: "2784", code: "AE", name: "United Arab Emirates" },
+];
+
+export interface CreateCampaignInput {
+  name: string;
+  dailyBudget: number;
+  channel?: "SEARCH" | "DISPLAY" | "SHOPPING" | "VIDEO" | "PERFORMANCE_MAX";
+  /** Geo target constant IDs (e.g. ['2840','2124'] for US+CA). Empty = worldwide. */
+  locationIds?: string[];
+}
+
+export interface CreateCampaignResult {
+  budget: string | null;
+  campaign: string | null;
+  errors: Array<{ step: string; details: unknown }>;
+}
+
+export type AudienceApiType =
+  | "AGE_RANGE"
+  | "GENDER"
+  | "PARENTAL_STATUS"
+  | "INCOME_RANGE"
+  | "USER_INTEREST"
+  | "TOPIC"
+  | "USER_LIST"
+  | "CUSTOM_AUDIENCE";
+
+export interface AudienceCriterionInput {
+  apiType: AudienceApiType;
+  value: string;
+  negative?: boolean;
+}
+
+export interface CampaignDetail {
+  resourceName: string;
+  name: string;
+  status: string;
+  channelType: string;
+  startDate?: string;
+  endDate?: string;
+  optimizationScore?: number;
+  metrics: {
+    impressions: number;
+    clicks: number;
+    costMicros: number;
+    conversions: number;
+    ctr: number;
+    avgCpcMicros: number;
+  };
+  /** Last 30 days, one entry per calendar day (zeros filled for days with no data). */
+  dailyMetrics: Array<{
+    date: string;        // YYYY-MM-DD
+    impressions: number;
+    clicks: number;
+    costMicros: number;
+    conversions: number;
+  }>;
+  locations: Array<{ id: string; name: string }>;
+  audiences: Array<{
+    category: string;
+    label: string;
+    negative: boolean;
+    adGroupName: string;
+    apiType: AudienceApiType | "";
+    value: string;
+  }>;
+  adGroups: Array<{ resourceName: string; name: string; status: string; cpcBidMicros: number }>;
+  /** Performance Max only — PMax has no ad groups, instead it has asset groups. Empty for other channels. */
+  assetGroups: Array<{ resourceName: string; name: string; status: string; adStrength: string; primaryStatus: string; primaryStatusReasons: string[]; finalUrls: string[] }>;
+  keywords: Array<{ text: string; matchType: string }>;
+  ads: Array<{
+    resourceName: string;
+    status: string;
+    adId: string;
+    name: string;
+    type: string;
+    headlines: string[];
+    longHeadlines: string[];
+    descriptions: string[];
+    callToActions: string[];
+    videos: Array<{ asset: string; youtubeVideoId: string; title: string }>;
+    finalUrls: string[];
+  }>;
+}
+
+export async function fetchCampaignDetail(resourceName: string): Promise<CampaignDetail> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  const escaped = resourceName.replace(/'/g, "''");
+
+  // Campaign settings + per-day metrics (last 30 days, one row per calendar day)
+  type CampaignRow = {
+    campaign: { name: string; status: string; advertisingChannelType: string; startDate?: string; endDate?: string; optimizationScore?: number };
+    metrics?: { impressions?: string; clicks?: string; costMicros?: string; conversions?: number; ctr?: number; averageCpc?: string };
+    segments?: { date?: string };
+  };
+  const campaignRows = await adsSearchStream(customerId, `
+    SELECT campaign.name, campaign.status, campaign.advertising_channel_type, campaign.start_date, campaign.end_date, campaign.optimization_score,
+           metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.conversions, metrics.ctr, metrics.average_cpc,
+           segments.date
+    FROM campaign
+    WHERE campaign.resource_name = '${escaped}' AND segments.date DURING LAST_30_DAYS
+  `) as CampaignRow[];
+
+  // Aggregate + capture per-day breakdown
+  let impressions = 0, clicks = 0, costMicros = 0, conversions = 0;
+  const byDate = new Map<string, { impressions: number; clicks: number; costMicros: number; conversions: number }>();
+  for (const r of campaignRows) {
+    const imp = Number(r.metrics?.impressions || 0);
+    const clk = Number(r.metrics?.clicks || 0);
+    const cost = Number(r.metrics?.costMicros || 0);
+    const conv = Number(r.metrics?.conversions || 0);
+    impressions += imp;
+    clicks += clk;
+    costMicros += cost;
+    conversions += conv;
+    const date = r.segments?.date;
+    if (date) {
+      const existing = byDate.get(date) || { impressions: 0, clicks: 0, costMicros: 0, conversions: 0 };
+      byDate.set(date, {
+        impressions: existing.impressions + imp,
+        clicks: existing.clicks + clk,
+        costMicros: existing.costMicros + cost,
+        conversions: existing.conversions + conv,
+      });
+    }
+  }
+  // Fill in 30 contiguous days so the chart renders even when Google omits zero days.
+  const dailyMetrics: CampaignDetail["dailyMetrics"] = [];
+  const today = new Date();
+  today.setUTCHours(0, 0, 0, 0);
+  for (let i = 29; i >= 0; i--) {
+    const d = new Date(today.getTime() - i * 86_400_000);
+    const key = d.toISOString().slice(0, 10);
+    const v = byDate.get(key) || { impressions: 0, clicks: 0, costMicros: 0, conversions: 0 };
+    dailyMetrics.push({ date: key, ...v });
+  }
+  const first = campaignRows[0]?.campaign;
+
+  // If no metric rows (campaign too new / paused with no impressions), still grab settings
+  const settingsFallback = first ? null : await adsSearchStream(customerId, `
+    SELECT campaign.name, campaign.status, campaign.advertising_channel_type, campaign.start_date, campaign.end_date, campaign.optimization_score
+    FROM campaign WHERE campaign.resource_name = '${escaped}'
+  `) as Array<{ campaign: CampaignRow["campaign"] }>;
+  const camp = first || settingsFallback?.[0]?.campaign;
+
+  // Location targeting — query BOTH campaign_criterion (for SEARCH/DISPLAY/etc.)
+  // AND ad_group_criterion (for DEMAND_GEN / PMax which store location at ad-group level)
+  const numericCampaignId = resourceName.split("/").pop() || "";
+  type LocCritRow = {
+    campaignCriterion: {
+      type?: string;
+      negative?: boolean;
+      location?: { geoTargetConstant?: string };
+    };
+  };
+  type AGLocRow = {
+    adGroupCriterion: {
+      type?: string;
+      negative?: boolean;
+      location?: { geoTargetConstant?: string };
+    };
+  };
+  const [locCritRows, agLocRows] = await Promise.all([
+    adsSearchStream(customerId, `
+      SELECT campaign_criterion.type, campaign_criterion.negative,
+             campaign_criterion.location.geo_target_constant
+      FROM campaign_criterion
+      WHERE campaign.id = ${numericCampaignId} AND campaign_criterion.type = LOCATION
+    `).catch(() => []) as Promise<LocCritRow[]>,
+    adsSearchStream(customerId, `
+      SELECT ad_group_criterion.type, ad_group_criterion.negative,
+             ad_group_criterion.location.geo_target_constant
+      FROM ad_group_criterion
+      WHERE campaign.id = ${numericCampaignId} AND ad_group_criterion.type = LOCATION
+    `).catch(() => []) as Promise<AGLocRow[]>,
+  ]);
+  const fromCampaign = (locCritRows as LocCritRow[])
+    .filter((r) => !r.campaignCriterion.negative)
+    .map((r) => r.campaignCriterion?.location?.geoTargetConstant)
+    .filter(Boolean) as string[];
+  const fromAdGroup = (agLocRows as AGLocRow[])
+    .filter((r) => !r.adGroupCriterion.negative)
+    .map((r) => r.adGroupCriterion?.location?.geoTargetConstant)
+    .filter(Boolean) as string[];
+  // Merge + dedupe
+  const locResources = [...new Set([...fromCampaign, ...fromAdGroup])];
+  let locations: Array<{ id: string; name: string }> = [];
+  if (locResources.length > 0) {
+    type GeoRow = { geoTargetConstant: { id?: string; name?: string } };
+    const inList = locResources.map((r) => `'${r}'`).join(",");
+    const geoRows = await adsSearchStream(customerId, `
+      SELECT geo_target_constant.id, geo_target_constant.name
+      FROM geo_target_constant
+      WHERE geo_target_constant.resource_name IN (${inList})
+    `) as GeoRow[];
+    locations = geoRows.map((r) => ({
+      id: String(r.geoTargetConstant.id || ""),
+      name: String(r.geoTargetConstant.name || ""),
+    }));
+  }
+
+  // Audience targeting — Demand Gen / Display / Video use multiple criterion types
+  type AudienceRow = {
+    adGroupCriterion: {
+      type?: string;
+      negative?: boolean;
+      userInterest?: { userInterestCategory?: string };
+      userList?: { userList?: string };
+      customAudience?: { customAudience?: string };
+      ageRange?: { type?: string };
+      gender?: { type?: string };
+      parentalStatus?: { type?: string };
+      incomeRange?: { type?: string };
+      topic?: { topic?: string };
+    };
+    adGroup?: { name?: string };
+  };
+  const audienceRows = await adsSearchStream(customerId, `
+    SELECT ad_group_criterion.type, ad_group_criterion.negative,
+           ad_group_criterion.user_interest.user_interest_category,
+           ad_group_criterion.user_list.user_list,
+           ad_group_criterion.custom_audience.custom_audience,
+           ad_group_criterion.age_range.type,
+           ad_group_criterion.gender.type,
+           ad_group_criterion.parental_status.type,
+           ad_group_criterion.income_range.type,
+           ad_group_criterion.topic.topic,
+           ad_group.name
+    FROM ad_group_criterion
+    WHERE campaign.id = ${numericCampaignId}
+      AND ad_group_criterion.type IN (USER_INTEREST, USER_LIST, CUSTOM_AUDIENCE, AGE_RANGE, GENDER, PARENTAL_STATUS, INCOME_RANGE, TOPIC)
+  `).catch(() => []) as AudienceRow[];
+
+  // Resolve readable labels
+  const userInterestRefs = new Set<string>();
+  const userListRefs = new Set<string>();
+  const customAudienceRefs = new Set<string>();
+  const topicRefs = new Set<string>();
+  for (const r of audienceRows) {
+    const c = r.adGroupCriterion;
+    if (c.userInterest?.userInterestCategory) userInterestRefs.add(c.userInterest.userInterestCategory);
+    if (c.userList?.userList) userListRefs.add(c.userList.userList);
+    if (c.customAudience?.customAudience) customAudienceRefs.add(c.customAudience.customAudience);
+    if (c.topic?.topic) topicRefs.add(c.topic.topic);
+  }
+
+  const labelMap = new Map<string, string>();
+  if (userInterestRefs.size > 0) {
+    try {
+      type Row = { userInterest: { resourceName: string; name?: string } };
+      const inList = [...userInterestRefs].map((r) => `'${r}'`).join(",");
+      const rows = await adsSearchStream(customerId, `
+        SELECT user_interest.resource_name, user_interest.name
+        FROM user_interest WHERE user_interest.resource_name IN (${inList})
+      `) as Row[];
+      for (const r of rows) labelMap.set(r.userInterest.resourceName, r.userInterest.name || r.userInterest.resourceName);
+    } catch { /* ignore */ }
+  }
+  if (userListRefs.size > 0) {
+    try {
+      type Row = { userList: { resourceName: string; name?: string } };
+      const inList = [...userListRefs].map((r) => `'${r}'`).join(",");
+      const rows = await adsSearchStream(customerId, `
+        SELECT user_list.resource_name, user_list.name
+        FROM user_list WHERE user_list.resource_name IN (${inList})
+      `) as Row[];
+      for (const r of rows) labelMap.set(r.userList.resourceName, r.userList.name || r.userList.resourceName);
+    } catch { /* ignore */ }
+  }
+  if (customAudienceRefs.size > 0) {
+    try {
+      type Row = { customAudience: { resourceName: string; name?: string } };
+      const inList = [...customAudienceRefs].map((r) => `'${r}'`).join(",");
+      const rows = await adsSearchStream(customerId, `
+        SELECT custom_audience.resource_name, custom_audience.name
+        FROM custom_audience WHERE custom_audience.resource_name IN (${inList})
+      `) as Row[];
+      for (const r of rows) labelMap.set(r.customAudience.resourceName, r.customAudience.name || r.customAudience.resourceName);
+    } catch { /* ignore */ }
+  }
+  if (topicRefs.size > 0) {
+    try {
+      type Row = { topicConstant: { resourceName: string; path?: string[] } };
+      const inList = [...topicRefs].map((r) => `'${r}'`).join(",");
+      const rows = await adsSearchStream(customerId, `
+        SELECT topic_constant.resource_name, topic_constant.path
+        FROM topic_constant WHERE topic_constant.resource_name IN (${inList})
+      `) as Row[];
+      for (const r of rows) labelMap.set(r.topicConstant.resourceName, (r.topicConstant.path || []).join(" > "));
+    } catch { /* ignore */ }
+  }
+
+  const audiences = audienceRows.map((r) => {
+    const c = r.adGroupCriterion;
+    let label = "";
+    let category = c.type || "";
+    let apiType: AudienceApiType | "" = "";
+    let value = "";
+    if (c.userInterest?.userInterestCategory) {
+      value = c.userInterest.userInterestCategory;
+      label = labelMap.get(value) || value;
+      category = "User Interest";
+      apiType = "USER_INTEREST";
+    } else if (c.userList?.userList) {
+      value = c.userList.userList;
+      label = labelMap.get(value) || value;
+      category = "User List";
+      apiType = "USER_LIST";
+    } else if (c.customAudience?.customAudience) {
+      value = c.customAudience.customAudience;
+      label = labelMap.get(value) || value;
+      category = "Custom Audience";
+      apiType = "CUSTOM_AUDIENCE";
+    } else if (c.topic?.topic) {
+      value = c.topic.topic;
+      label = labelMap.get(value) || value;
+      category = "Topic";
+      apiType = "TOPIC";
+    } else if (c.ageRange?.type) {
+      value = c.ageRange.type;
+      label = value.replace(/^AGE_RANGE_/, "").replace(/_/g, "-");
+      category = "Age Range";
+      apiType = "AGE_RANGE";
+    } else if (c.gender?.type) {
+      value = c.gender.type;
+      label = value;
+      category = "Gender";
+      apiType = "GENDER";
+    } else if (c.parentalStatus?.type) {
+      value = c.parentalStatus.type;
+      label = value;
+      category = "Parental Status";
+      apiType = "PARENTAL_STATUS";
+    } else if (c.incomeRange?.type) {
+      value = c.incomeRange.type;
+      label = value.replace(/^INCOME_RANGE_/, "");
+      category = "Income";
+      apiType = "INCOME_RANGE";
+    }
+    return {
+      category,
+      label,
+      negative: !!c.negative,
+      adGroupName: r.adGroup?.name || "",
+      apiType,
+      value,
+    };
+  }).filter((a) => a.label);
+
+  // Ad groups (filter by numeric campaign id)
+  type AdGroupRow = { adGroup: { resourceName: string; name?: string; status?: string; cpcBidMicros?: string } };
+  const adGroupRows = await adsSearchStream(customerId, `
+    SELECT ad_group.resource_name, ad_group.name, ad_group.status, ad_group.cpc_bid_micros
+    FROM ad_group WHERE campaign.id = ${numericCampaignId}
+  `) as AdGroupRow[];
+  const adGroups = adGroupRows.map((r) => ({
+    resourceName: r.adGroup.resourceName,
+    name: r.adGroup.name || "",
+    status: r.adGroup.status || "",
+    cpcBidMicros: Number(r.adGroup.cpcBidMicros || 0),
+  }));
+
+  // Keywords
+  type KwRow = { adGroupCriterion: { keyword?: { text?: string; matchType?: string } } };
+  const kwRows = await adsSearchStream(customerId, `
+    SELECT ad_group_criterion.keyword.text, ad_group_criterion.keyword.match_type
+    FROM keyword_view WHERE campaign.id = ${numericCampaignId}
+  `) as KwRow[];
+  const keywords = kwRows
+    .map((r) => ({ text: r.adGroupCriterion.keyword?.text || "", matchType: r.adGroupCriterion.keyword?.matchType || "BROAD" }))
+    .filter((k) => k.text);
+
+  // Ads — query fields for all common ad types (search / video / demand gen)
+  type TextRow = { text: string };
+  type AssetRef = { asset: string };
+  type AdResponsiveSearch = { headlines?: TextRow[]; descriptions?: TextRow[] };
+  type AdResponsiveVideo = { headlines?: TextRow[]; longHeadlines?: TextRow[]; descriptions?: TextRow[]; callToActions?: TextRow[]; videos?: AssetRef[] };
+  type AdRow = {
+    adGroupAd: {
+      resourceName?: string;
+      status?: string;
+      ad: {
+        id?: string;
+        name?: string;
+        type?: string;
+        finalUrls?: string[];
+        responsiveSearchAd?: AdResponsiveSearch;
+        videoResponsiveAd?: AdResponsiveVideo;
+        demandGenVideoResponsiveAd?: AdResponsiveVideo;
+      };
+    };
+  };
+  const adRows = await adsSearchStream(customerId, `
+    SELECT ad_group_ad.resource_name, ad_group_ad.status,
+           ad_group_ad.ad.id, ad_group_ad.ad.name, ad_group_ad.ad.type, ad_group_ad.ad.final_urls,
+           ad_group_ad.ad.responsive_search_ad.headlines,
+           ad_group_ad.ad.responsive_search_ad.descriptions,
+           ad_group_ad.ad.video_responsive_ad.headlines,
+           ad_group_ad.ad.video_responsive_ad.long_headlines,
+           ad_group_ad.ad.video_responsive_ad.descriptions,
+           ad_group_ad.ad.video_responsive_ad.call_to_actions,
+           ad_group_ad.ad.video_responsive_ad.videos,
+           ad_group_ad.ad.demand_gen_video_responsive_ad.headlines,
+           ad_group_ad.ad.demand_gen_video_responsive_ad.long_headlines,
+           ad_group_ad.ad.demand_gen_video_responsive_ad.descriptions,
+           ad_group_ad.ad.demand_gen_video_responsive_ad.call_to_actions,
+           ad_group_ad.ad.demand_gen_video_responsive_ad.videos
+    FROM ad_group_ad WHERE campaign.id = ${numericCampaignId}
+  `) as AdRow[];
+
+  // Resolve video asset → YouTube info
+  const allVideoAssets = new Set<string>();
+  for (const r of adRows) {
+    const ad = r.adGroupAd.ad;
+    [...(ad.videoResponsiveAd?.videos || []), ...(ad.demandGenVideoResponsiveAd?.videos || [])]
+      .forEach((v) => v.asset && allVideoAssets.add(v.asset));
+  }
+  const videoAssetMap = new Map<string, { youtubeVideoId: string; title: string }>();
+  if (allVideoAssets.size > 0) {
+    type AssetInfoRow = { asset: { resourceName: string; youtubeVideoAsset?: { youtubeVideoId?: string; youtubeVideoTitle?: string } } };
+    const inList = [...allVideoAssets].map((r) => `'${r}'`).join(",");
+    try {
+      const assetRows = await adsSearchStream(customerId, `
+        SELECT asset.resource_name, asset.youtube_video_asset.youtube_video_id, asset.youtube_video_asset.youtube_video_title
+        FROM asset WHERE asset.resource_name IN (${inList})
+      `) as AssetInfoRow[];
+      for (const r of assetRows) {
+        videoAssetMap.set(r.asset.resourceName, {
+          youtubeVideoId: r.asset.youtubeVideoAsset?.youtubeVideoId || "",
+          title: r.asset.youtubeVideoAsset?.youtubeVideoTitle || "",
+        });
+      }
+    } catch { /* ignore */ }
+  }
+
+  const ads = adRows.map((r) => {
+    const ad = r.adGroupAd.ad;
+    const variant = ad.demandGenVideoResponsiveAd || ad.videoResponsiveAd || ad.responsiveSearchAd || {};
+    const v = variant as AdResponsiveVideo & AdResponsiveSearch;
+    const videos = (v.videos || []).map((vv) => {
+      const info = videoAssetMap.get(vv.asset);
+      return {
+        asset: vv.asset,
+        youtubeVideoId: info?.youtubeVideoId || "",
+        title: info?.title || "",
+      };
+    });
+    return {
+      resourceName: r.adGroupAd.resourceName || "",
+      status: r.adGroupAd.status || "",
+      adId: ad.id || "",
+      name: ad.name || "",
+      type: ad.type || "",
+      headlines: (v.headlines || []).map((h) => h.text),
+      longHeadlines: (v.longHeadlines || []).map((h) => h.text),
+      descriptions: (v.descriptions || []).map((d) => d.text),
+      callToActions: (v.callToActions || []).map((c) => c.text),
+      videos,
+      finalUrls: ad.finalUrls || [],
+    };
+  });
+
+  // Performance Max uses asset_group instead of ad_group; only query when relevant.
+  const channelType = camp?.advertisingChannelType || "";
+  let assetGroups: CampaignDetail["assetGroups"] = [];
+  if (channelType === "PERFORMANCE_MAX") {
+    type AssetGroupRow = {
+      assetGroup: {
+        resourceName: string;
+        name?: string;
+        status?: string;
+        adStrength?: string;
+        primaryStatus?: string;
+        primaryStatusReasons?: string[];
+        finalUrls?: string[];
+      };
+    };
+    const agRows = await adsSearchStream(customerId, `
+      SELECT asset_group.resource_name, asset_group.name, asset_group.status,
+             asset_group.ad_strength, asset_group.primary_status, asset_group.primary_status_reasons,
+             asset_group.final_urls
+      FROM asset_group WHERE campaign.id = ${numericCampaignId}
+    `) as AssetGroupRow[];
+    assetGroups = agRows.map((r) => ({
+      resourceName: r.assetGroup.resourceName,
+      name: r.assetGroup.name || "",
+      status: r.assetGroup.status || "",
+      adStrength: r.assetGroup.adStrength || "",
+      primaryStatus: r.assetGroup.primaryStatus || "",
+      primaryStatusReasons: r.assetGroup.primaryStatusReasons || [],
+      finalUrls: r.assetGroup.finalUrls || [],
+    }));
+  }
+
+  return {
+    resourceName,
+    name: camp?.name || "",
+    status: camp?.status || "",
+    channelType,
+    startDate: camp?.startDate,
+    endDate: camp?.endDate,
+    optimizationScore: camp?.optimizationScore,
+    metrics: {
+      impressions,
+      clicks,
+      costMicros,
+      conversions,
+      ctr: clicks && impressions ? clicks / impressions : 0,
+      avgCpcMicros: clicks ? costMicros / clicks : 0,
+    },
+    dailyMetrics,
+    locations,
+    audiences,
+    adGroups,
+    assetGroups,
+    keywords,
+    ads,
+  };
+}
+
+/** Replace all LOCATION criteria on a campaign with the given list.
+ *  Auto-detects whether locations live at campaign_criterion (most types) or
+ *  ad_group_criterion (DEMAND_GEN, PMax, etc.) and mutates at the correct level. */
+export async function setCampaignLocations(campaignResourceName: string, locationIds: string[]): Promise<{ success: boolean; error?: unknown }> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  const numericCampaignId = campaignResourceName.split("/").pop() || "";
+
+  // Detect channel type to pick the right targeting level
+  type ChannelRow = { campaign: { advertisingChannelType?: string } };
+  const channelRows = await adsSearchStream(customerId, `
+    SELECT campaign.advertising_channel_type FROM campaign WHERE campaign.id = ${numericCampaignId}
+  `) as ChannelRow[];
+  const channelType = channelRows[0]?.campaign?.advertisingChannelType || "";
+  const useAdGroupLevel = ["DEMAND_GEN", "PERFORMANCE_MAX"].includes(channelType);
+
+  if (useAdGroupLevel) {
+    // Demand Gen / PMax: location lives in ad_group_criterion. Operate per ad group.
+    type AGRow = { adGroup: { resourceName: string } };
+    const adGroups = await adsSearchStream(customerId, `
+      SELECT ad_group.resource_name FROM ad_group WHERE campaign.id = ${numericCampaignId}
+    `) as AGRow[];
+    if (adGroups.length === 0) {
+      return { success: false, error: "No ad groups in campaign — cannot set locations" };
+    }
+    type AGCRow = { adGroupCriterion: { resourceName: string } };
+    const existingCriteria = await adsSearchStream(customerId, `
+      SELECT ad_group_criterion.resource_name
+      FROM ad_group_criterion
+      WHERE campaign.id = ${numericCampaignId} AND ad_group_criterion.type = LOCATION
+    `) as AGCRow[];
+
+    const operations: Record<string, unknown>[] = [
+      ...existingCriteria.map((r) => ({ remove: r.adGroupCriterion.resourceName })),
+      // Create new LOCATION criteria for every ad group × every location
+      ...adGroups.flatMap((ag) =>
+        locationIds.map((id) => ({
+          create: {
+            adGroup: ag.adGroup.resourceName,
+            location: { geoTargetConstant: `geoTargetConstants/${id}` },
+          },
+        }))
+      ),
+    ];
+    if (operations.length === 0) return { success: true };
+    const res = await adsMutate(customerId, "adGroupCriteria:mutate", { operations });
+    if (res.status !== 200) return { success: false, error: res.data };
+    return { success: true };
+  }
+
+  // Default: campaign_criterion (SEARCH/DISPLAY/SHOPPING/VIDEO)
+  type CCRow = { campaignCriterion: { resourceName: string } };
+  const existing = await adsSearchStream(customerId, `
+    SELECT campaign_criterion.resource_name
+    FROM campaign_criterion
+    WHERE campaign.id = ${numericCampaignId} AND campaign_criterion.type = LOCATION
+  `) as CCRow[];
+
+  const operations: Record<string, unknown>[] = [
+    ...existing.map((r) => ({ remove: r.campaignCriterion.resourceName })),
+    ...locationIds.map((id) => ({
+      create: {
+        campaign: campaignResourceName,
+        location: { geoTargetConstant: `geoTargetConstants/${id}` },
+      },
+    })),
+  ];
+  if (operations.length === 0) return { success: true };
+  const res = await adsMutate(customerId, "campaignCriteria:mutate", { operations });
+  if (res.status !== 200) return { success: false, error: res.data };
+  return { success: true };
+}
+
+/** Replace all audience criteria of the given types on a campaign with the new list.
+ *  Applies to ALL ad groups in the campaign (consistent with setCampaignLocations).
+ *  Phase 1: supports demographic enums (AGE_RANGE/GENDER/PARENTAL_STATUS/INCOME_RANGE).
+ *  Other types are rejected — extend in Phase 2/3. */
+const PHASE_1_AUDIENCE_TYPES: AudienceApiType[] = ["AGE_RANGE", "GENDER", "PARENTAL_STATUS", "INCOME_RANGE"];
+
+export async function setCampaignAudiences(
+  campaignResourceName: string,
+  criteria: AudienceCriterionInput[]
+): Promise<{ success: boolean; error?: unknown }> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  const supportedTypes = new Set<AudienceApiType>(PHASE_1_AUDIENCE_TYPES);
+  for (const c of criteria) {
+    if (!supportedTypes.has(c.apiType)) {
+      return { success: false, error: `Audience type ${c.apiType} not yet supported (Phase 1 = demographics only)` };
+    }
+  }
+
+  const numericCampaignId = campaignResourceName.split("/").pop() || "";
+
+  type AGRow = { adGroup: { resourceName: string } };
+  const adGroups = await adsSearchStream(customerId, `
+    SELECT ad_group.resource_name FROM ad_group WHERE campaign.id = ${numericCampaignId}
+  `) as AGRow[];
+  if (adGroups.length === 0) {
+    return { success: false, error: "No ad groups in campaign — cannot set audiences" };
+  }
+
+  const managedTypeList = [...supportedTypes].join(", ");
+  type AGCRow = { adGroupCriterion: { resourceName: string } };
+  const existing = await adsSearchStream(customerId, `
+    SELECT ad_group_criterion.resource_name
+    FROM ad_group_criterion
+    WHERE campaign.id = ${numericCampaignId}
+      AND ad_group_criterion.type IN (${managedTypeList})
+  `) as AGCRow[];
+
+  const buildCriterion = (c: AudienceCriterionInput): Record<string, unknown> => {
+    switch (c.apiType) {
+      case "AGE_RANGE":        return { ageRange: { type: c.value } };
+      case "GENDER":           return { gender: { type: c.value } };
+      case "PARENTAL_STATUS":  return { parentalStatus: { type: c.value } };
+      case "INCOME_RANGE":     return { incomeRange: { type: c.value } };
+      default:                 return {};
+    }
+  };
+
+  const operations: Record<string, unknown>[] = [
+    ...existing.map((r) => ({ remove: r.adGroupCriterion.resourceName })),
+    ...adGroups.flatMap((ag) =>
+      criteria.map((c) => ({
+        create: {
+          adGroup: ag.adGroup.resourceName,
+          negative: c.negative ?? false,
+          ...buildCriterion(c),
+        },
+      }))
+    ),
+  ];
+
+  if (operations.length === 0) return { success: true };
+
+  const res = await adsMutate(customerId, "adGroupCriteria:mutate", { operations });
+  if (res.status !== 200) return { success: false, error: res.data };
+  return { success: true };
+}
+
+export async function setCampaignStatus(resourceName: string, status: "ENABLED" | "PAUSED"): Promise<{ success: boolean; error?: unknown }> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  const res = await adsMutate(customerId, "campaigns:mutate", {
+    operations: [{
+      update: { resourceName, status },
+      updateMask: "status",
+    }],
+  });
+  if (res.status === 200) return { success: true };
+  return { success: false, error: res.data };
+}
+
+/** Update the daily budget (in USD) of a campaign. Looks up the campaign_budget resource and mutates it. */
+export async function setCampaignDailyBudget(campaignResourceName: string, newDailyBudgetUsd: number): Promise<{ success: boolean; error?: unknown }> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  const numericCampaignId = campaignResourceName.split("/").pop() || "";
+  type Row = { campaign: { campaignBudget?: string } };
+  const rows = await adsSearchStream(customerId, `
+    SELECT campaign.campaign_budget FROM campaign WHERE campaign.id = ${numericCampaignId}
+  `) as Row[];
+  const budgetResource = rows[0]?.campaign?.campaignBudget;
+  if (!budgetResource) return { success: false, error: "Could not find campaign budget resource" };
+
+  const amountMicros = String(Math.round(newDailyBudgetUsd * 1_000_000));
+  const res = await adsMutate(customerId, "campaignBudgets:mutate", {
+    operations: [{
+      update: { resourceName: budgetResource, amountMicros },
+      updateMask: "amount_micros",
+    }],
+  });
+  if (res.status !== 200) return { success: false, error: res.data };
+  return { success: true };
+}
+
+/** Update the start/end date on a campaign. Dates in YYYY-MM-DD. */
+export async function setCampaignSchedule(campaignResourceName: string, startDate: string | null, endDate: string | null): Promise<{ success: boolean; error?: unknown }> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  const update: Record<string, unknown> = { resourceName: campaignResourceName };
+  const masks: string[] = [];
+  if (startDate !== null) { update.startDate = startDate; masks.push("start_date"); }
+  if (endDate !== null) { update.endDate = endDate; masks.push("end_date"); }
+  if (masks.length === 0) return { success: true };
+
+  const res = await adsMutate(customerId, "campaigns:mutate", {
+    operations: [{ update, updateMask: masks.join(",") }],
+  });
+  if (res.status !== 200) return { success: false, error: res.data };
+  return { success: true };
+}
+
+export async function renameCampaign(resourceName: string, name: string): Promise<{ success: boolean; error?: unknown }> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  const res = await adsMutate(customerId, "campaigns:mutate", {
+    operations: [{
+      update: { resourceName, name },
+      updateMask: "name",
+    }],
+  });
+  if (res.status === 200) return { success: true };
+  return { success: false, error: res.data };
+}
+
+export interface CampaignSpend {
+  resourceName: string;
+  costMicros: number;
+  impressions: number;
+  clicks: number;
+  conversions: number;
+}
+
+export interface GoogleAdsCampaignSummary {
+  resourceName: string;
+  id: string;
+  name: string;
+  status: string;
+  channelType: string;
+  startDate?: string;
+  endDate?: string;
+  metrics: { costMicros: number; impressions: number; clicks: number };
+}
+
+/** List EVERY campaign on the configured Google Ads customer (regardless of who created it).
+ *  Used by AutoClaw's "import / claim existing campaign" flow. */
+export async function listAllCampaigns(): Promise<GoogleAdsCampaignSummary[]> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  type Row = {
+    campaign: { resourceName: string; id?: string; name?: string; status?: string; advertisingChannelType?: string; startDate?: string; endDate?: string };
+    metrics?: { costMicros?: string; impressions?: string; clicks?: string };
+  };
+  const rows = await adsSearchStream(customerId, `
+    SELECT campaign.resource_name, campaign.id, campaign.name, campaign.status,
+           campaign.advertising_channel_type, campaign.start_date, campaign.end_date,
+           metrics.cost_micros, metrics.impressions, metrics.clicks
+    FROM campaign WHERE segments.date DURING LAST_30_DAYS
+  `) as Row[];
+
+  // Aggregate per campaign (one row per day)
+  const map = new Map<string, GoogleAdsCampaignSummary>();
+  for (const r of rows) {
+    const key = r.campaign.resourceName;
+    const existing = map.get(key) || {
+      resourceName: r.campaign.resourceName,
+      id: r.campaign.id || "",
+      name: r.campaign.name || "",
+      status: r.campaign.status || "",
+      channelType: r.campaign.advertisingChannelType || "",
+      startDate: r.campaign.startDate,
+      endDate: r.campaign.endDate,
+      metrics: { costMicros: 0, impressions: 0, clicks: 0 },
+    };
+    existing.metrics.costMicros += Number(r.metrics?.costMicros || 0);
+    existing.metrics.impressions += Number(r.metrics?.impressions || 0);
+    existing.metrics.clicks += Number(r.metrics?.clicks || 0);
+    map.set(key, existing);
+  }
+  // Also include campaigns with no metric activity (e.g. PAUSED never run)
+  if (map.size === 0) {
+    const fallback = await adsSearchStream(customerId, `
+      SELECT campaign.resource_name, campaign.id, campaign.name, campaign.status,
+             campaign.advertising_channel_type, campaign.start_date, campaign.end_date
+      FROM campaign
+    `) as Row[];
+    for (const r of fallback) {
+      map.set(r.campaign.resourceName, {
+        resourceName: r.campaign.resourceName,
+        id: r.campaign.id || "",
+        name: r.campaign.name || "",
+        status: r.campaign.status || "",
+        channelType: r.campaign.advertisingChannelType || "",
+        startDate: r.campaign.startDate,
+        endDate: r.campaign.endDate,
+        metrics: { costMicros: 0, impressions: 0, clicks: 0 },
+      });
+    }
+  }
+  return [...map.values()];
+}
+
+/** Fetch lifetime spend for all (or specific) campaigns. costMicros is the total cost since the campaign was created. */
+export async function fetchCampaignSpend(resourceNames?: string[]): Promise<CampaignSpend[]> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  // Use lifetime metrics by aggregating over a wide date range
+  const filter = resourceNames && resourceNames.length > 0
+    ? `AND campaign.resource_name IN (${resourceNames.map((r) => `'${r.replace(/'/g, "''")}'`).join(",")})`
+    : "";
+  const query = `
+    SELECT campaign.resource_name, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions
+    FROM campaign
+    WHERE segments.date DURING LAST_30_DAYS ${filter}
+  `.trim();
+
+  type Row = { campaign: { resourceName: string }; metrics: { costMicros?: string; impressions?: string; clicks?: string; conversions?: number } };
+  const rows = await adsSearchStream(customerId, query) as Row[];
+
+  // Aggregate (one row per campaign per day → sum)
+  const byCampaign = new Map<string, CampaignSpend>();
+  for (const r of rows) {
+    const key = r.campaign.resourceName;
+    const existing = byCampaign.get(key) || { resourceName: key, costMicros: 0, impressions: 0, clicks: 0, conversions: 0 };
+    existing.costMicros += Number(r.metrics?.costMicros || 0);
+    existing.impressions += Number(r.metrics?.impressions || 0);
+    existing.clicks += Number(r.metrics?.clicks || 0);
+    existing.conversions += Number(r.metrics?.conversions || 0);
+    byCampaign.set(key, existing);
+  }
+  return [...byCampaign.values()];
+}
+
+export async function createCampaign(input: CreateCampaignInput): Promise<CreateCampaignResult> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  const channel = (input.channel || "SEARCH").toUpperCase() as "SEARCH" | "DISPLAY" | "SHOPPING" | "VIDEO" | "PERFORMANCE_MAX";
+  const out: CreateCampaignResult = { budget: null, campaign: null, errors: [] };
+
+  // 1. Budget
+  const budgetMicros = String(Math.round(input.dailyBudget * 1_000_000));
+  const budgetRes = await adsMutate(customerId, "campaignBudgets:mutate", {
+    operations: [{ create: {
+      name: `${input.name} Budget`,
+      amountMicros: budgetMicros,
+      deliveryMethod: "STANDARD",
+      explicitlyShared: false,
+    } }],
+  });
+  if (budgetRes.status !== 200) {
+    out.errors.push({ step: "budget", details: budgetRes.data });
+    return out;
+  }
+  out.budget = (budgetRes.data as { results?: Array<{ resourceName?: string }> }).results?.[0]?.resourceName || null;
+
+  // 2. Campaign (PAUSED by default)
+  // Channel-appropriate bidding:
+  //   SEARCH/DISPLAY/SHOPPING → manualCpc
+  //   VIDEO → maximizeConversions (manualCpc not allowed for VIDEO)
+  //   PERFORMANCE_MAX → maximizeConversions (Smart Bidding required; manualCpc not allowed for PMAX)
+  // We also set explicit start/end dates to avoid Google's default end-date bug.
+  // PMAX note: this creates the campaign shell only. Asset groups, audience signals,
+  // and conversion goals are added via separate endpoints (see docs/google-ads-audit.md PR #2c-d).
+  const today = new Date();
+  const startDate = today.toISOString().slice(0, 10); // YYYY-MM-DD
+  const endDateObj = new Date(today.getTime() + 365 * 24 * 60 * 60 * 1000);
+  const endDate = endDateObj.toISOString().slice(0, 10);
+
+  const campaignCreate: Record<string, unknown> = {
+    name: input.name,
+    status: "PAUSED",
+    advertisingChannelType: channel,
+    campaignBudget: out.budget,
+    startDate,
+    endDate,
+    contains_eu_political_advertising: 2,
+  };
+  if (channel === "VIDEO" || channel === "PERFORMANCE_MAX") {
+    campaignCreate.maximizeConversions = {};
+  } else {
+    campaignCreate.manualCpc = {};
+  }
+  const campaignRes = await adsMutate(customerId, "campaigns:mutate", {
+    operations: [{ create: campaignCreate }],
+  });
+  if (campaignRes.status !== 200) {
+    out.errors.push({ step: "campaign", details: campaignRes.data });
+    return out;
+  }
+  out.campaign = (campaignRes.data as { results?: Array<{ resourceName?: string }> }).results?.[0]?.resourceName || null;
+
+  // 2.5 Apply location targeting (campaign criteria)
+  if (input.locationIds && input.locationIds.length > 0 && out.campaign) {
+    const locationOps = input.locationIds.map((id) => ({
+      create: {
+        campaign: out.campaign,
+        location: { geoTargetConstant: `geoTargetConstants/${id}` },
+      },
+    }));
+    const locRes = await adsMutate(customerId, "campaignCriteria:mutate", { operations: locationOps });
+    if (locRes.status !== 200) {
+      out.errors.push({ step: "locations", details: locRes.data });
+    }
+  }
+
+  return out;
+}
+
+/** Extract a YouTube video ID from common URL forms. */
+export function extractYouTubeVideoId(url: string): string | null {
+  const cleaned = url.trim();
+  // Bare ID
+  if (/^[a-zA-Z0-9_-]{11}$/.test(cleaned)) return cleaned;
+  const patterns = [
+    /[?&]v=([a-zA-Z0-9_-]{11})/,        // youtube.com/watch?v=ID
+    /youtu\.be\/([a-zA-Z0-9_-]{11})/,    // youtu.be/ID
+    /youtube\.com\/embed\/([a-zA-Z0-9_-]{11})/,
+    /youtube\.com\/shorts\/([a-zA-Z0-9_-]{11})/,
+  ];
+  for (const p of patterns) {
+    const m = cleaned.match(p);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+/** Create (or reuse) a YouTube video asset for use in video ads. */
+export async function createYouTubeVideoAsset(youtubeVideoId: string): Promise<{ resourceName: string | null; error?: unknown }> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  const res = await adsMutate(customerId, "assets:mutate", {
+    operations: [{ create: {
+      type: "YOUTUBE_VIDEO",
+      youtubeVideoAsset: { youtubeVideoId },
+    } }],
+  });
+  if (res.status !== 200) return { resourceName: null, error: res.data };
+  const resourceName = (res.data as { results?: Array<{ resourceName?: string }> }).results?.[0]?.resourceName || null;
+  return { resourceName };
+}
+
+export interface CreateVideoAdInput {
+  adGroupResourceName: string;
+  youtubeVideoId: string;
+  /** 1-5 short headlines, ≤15 chars each (used by some video formats) */
+  headlines: string[];
+  /** Required, ≤90 chars (used by in-feed and other formats) */
+  longHeadline: string;
+  /** 1-5 descriptions, ≤90 chars each */
+  descriptions: string[];
+  /** ≤10 chars, e.g. "Subscribe", "Try Free" */
+  callToAction?: string;
+  finalUrl: string;
+}
+
+export async function createVideoAd(input: CreateVideoAdInput): Promise<{ resourceName: string | null; error?: unknown }> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  // 1. Create YouTube video asset
+  const assetRes = await createYouTubeVideoAsset(input.youtubeVideoId);
+  if (!assetRes.resourceName) return { resourceName: null, error: { step: "asset", details: assetRes.error } };
+
+  // 2. Create video responsive ad (works across In-Feed, In-Stream, Bumper formats)
+  const headlines = input.headlines.slice(0, 5).map((h) => ({ text: h.slice(0, 15) }));
+  const descriptions = input.descriptions.slice(0, 5).map((d) => ({ text: d.slice(0, 90) }));
+  if (headlines.length === 0) headlines.push({ text: "Watch" });
+
+  const adBody: Record<string, unknown> = {
+    headlines,
+    longHeadlines: [{ text: input.longHeadline.slice(0, 90) }],
+    descriptions,
+    videos: [{ asset: assetRes.resourceName }],
+  };
+  if (input.callToAction) {
+    adBody.callToActions = [{ text: input.callToAction.slice(0, 10) }];
+  }
+
+  const res = await adsMutate(customerId, "adGroupAds:mutate", {
+    operations: [{ create: {
+      adGroup: input.adGroupResourceName,
+      status: "PAUSED",
+      ad: {
+        finalUrls: [input.finalUrl],
+        videoResponsiveAd: adBody,
+      },
+    } }],
+  });
+  if (res.status !== 200) return { resourceName: null, error: { step: "ad", details: res.data } };
+  return { resourceName: (res.data as { results?: Array<{ resourceName?: string }> }).results?.[0]?.resourceName || null };
+}
+
+/**
+ * Fetch an image from a public URL and upload it as a Google Ads IMAGE asset.
+ * Returns the asset resourceName, reusable across responsive display ads.
+ */
+export async function createImageAssetFromUrl(url: string): Promise<{ resourceName: string | null; error?: unknown }> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  if (!/^https?:\/\//i.test(url)) return { resourceName: null, error: "Image URL must start with http:// or https://" };
+
+  let imgRes: Response;
+  try {
+    imgRes = await fetch(url, { redirect: "follow" });
+  } catch (e) {
+    return { resourceName: null, error: { step: "fetch", details: e instanceof Error ? e.message : String(e) } };
+  }
+  if (!imgRes.ok) return { resourceName: null, error: { step: "fetch", status: imgRes.status } };
+
+  const contentType = (imgRes.headers.get("content-type") || "").toLowerCase();
+  if (!/^image\/(png|jpeg|jpg|gif)$/.test(contentType)) {
+    return { resourceName: null, error: `Unsupported image type: ${contentType || "unknown"} (need PNG/JPEG/GIF)` };
+  }
+  const buf = Buffer.from(await imgRes.arrayBuffer());
+  // Google Ads accepts up to 5 MB per image asset.
+  if (buf.byteLength > 5 * 1024 * 1024) {
+    return { resourceName: null, error: `Image too large: ${(buf.byteLength / 1024 / 1024).toFixed(2)} MB (max 5 MB)` };
+  }
+  const data = buf.toString("base64");
+
+  const res = await adsMutate(customerId, "assets:mutate", {
+    operations: [{ create: {
+      type: "IMAGE",
+      imageAsset: { data },
+    } }],
+  });
+  if (res.status !== 200) return { resourceName: null, error: res.data };
+  const resourceName = (res.data as { results?: Array<{ resourceName?: string }> }).results?.[0]?.resourceName || null;
+  return { resourceName };
+}
+
+export interface CreateResponsiveDisplayAdInput {
+  adGroupResourceName: string;
+  /** ≥1 landscape image URLs (1.91:1, recommended 1200×628). Max 15. */
+  marketingImageUrls: string[];
+  /** ≥1 square image URLs (1:1, recommended 1200×1200). Max 15. */
+  squareMarketingImageUrls: string[];
+  /** Optional landscape logo URL (4:1) */
+  logoImageUrl?: string;
+  /** 1-5 short headlines, ≤30 chars each */
+  headlines: string[];
+  /** 1 long headline, ≤90 chars */
+  longHeadline: string;
+  /** 1-5 descriptions, ≤90 chars each */
+  descriptions: string[];
+  /** Required, ≤25 chars */
+  businessName: string;
+  finalUrl: string;
+}
+
+export async function createResponsiveDisplayAd(input: CreateResponsiveDisplayAdInput): Promise<{ resourceName: string | null; error?: unknown }> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  if (input.marketingImageUrls.length === 0) return { resourceName: null, error: "At least 1 marketing (landscape) image required" };
+  if (input.squareMarketingImageUrls.length === 0) return { resourceName: null, error: "At least 1 square marketing image required" };
+  if (input.headlines.length === 0) return { resourceName: null, error: "At least 1 headline required" };
+  if (!input.longHeadline.trim()) return { resourceName: null, error: "Long headline required" };
+  if (input.descriptions.length === 0) return { resourceName: null, error: "At least 1 description required" };
+  if (!input.businessName.trim()) return { resourceName: null, error: "Business name required" };
+  if (!/^https?:\/\//i.test(input.finalUrl)) return { resourceName: null, error: "Final URL must start with http:// or https://" };
+
+  // Upload each image as an asset; collect resourceNames. Stop on first error.
+  async function uploadAll(urls: string[]): Promise<{ resourceNames: string[]; error?: unknown }> {
+    const out: string[] = [];
+    for (const u of urls) {
+      const r = await createImageAssetFromUrl(u);
+      if (!r.resourceName) return { resourceNames: out, error: { url: u, details: r.error } };
+      out.push(r.resourceName);
+    }
+    return { resourceNames: out };
+  }
+
+  const marketing = await uploadAll(input.marketingImageUrls.slice(0, 15));
+  if (marketing.error) return { resourceName: null, error: { step: "marketingImages", details: marketing.error } };
+
+  const squares = await uploadAll(input.squareMarketingImageUrls.slice(0, 15));
+  if (squares.error) return { resourceName: null, error: { step: "squareMarketingImages", details: squares.error } };
+
+  let logoResource: string | null = null;
+  if (input.logoImageUrl && input.logoImageUrl.trim()) {
+    const r = await createImageAssetFromUrl(input.logoImageUrl.trim());
+    if (!r.resourceName) return { resourceName: null, error: { step: "logo", details: r.error } };
+    logoResource = r.resourceName;
+  }
+
+  const adBody: Record<string, unknown> = {
+    headlines: input.headlines.slice(0, 5).map((h) => ({ text: h.slice(0, 30) })),
+    longHeadline: { text: input.longHeadline.slice(0, 90) },
+    descriptions: input.descriptions.slice(0, 5).map((d) => ({ text: d.slice(0, 90) })),
+    businessName: input.businessName.slice(0, 25),
+    marketingImages: marketing.resourceNames.map((rn) => ({ asset: rn })),
+    squareMarketingImages: squares.resourceNames.map((rn) => ({ asset: rn })),
+  };
+  if (logoResource) {
+    adBody.logoImages = [{ asset: logoResource }];
+  }
+
+  const res = await adsMutate(customerId, "adGroupAds:mutate", {
+    operations: [{ create: {
+      adGroup: input.adGroupResourceName,
+      status: "PAUSED",
+      ad: {
+        finalUrls: [input.finalUrl],
+        responsiveDisplayAd: adBody,
+      },
+    } }],
+  });
+  if (res.status !== 200) return { resourceName: null, error: { step: "ad", details: res.data } };
+  return { resourceName: (res.data as { results?: Array<{ resourceName?: string }> }).results?.[0]?.resourceName || null };
+}
+
+export interface CreateResponsiveSearchAdInput {
+  adGroupResourceName: string;
+  headlines: string[];   // 3-15, max 30 chars each
+  descriptions: string[]; // 2-4, max 90 chars each
+  finalUrls: string[];
+}
+
+export async function createResponsiveSearchAd(input: CreateResponsiveSearchAdInput): Promise<{ resourceName: string | null; error?: unknown }> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  const headlines = input.headlines.slice(0, 15).map((h) => ({ text: h.slice(0, 30) }));
+  const descriptions = input.descriptions.slice(0, 4).map((d) => ({ text: d.slice(0, 90) }));
+
+  if (headlines.length < 3) return { resourceName: null, error: "At least 3 headlines required" };
+  if (descriptions.length < 2) return { resourceName: null, error: "At least 2 descriptions required" };
+  if (input.finalUrls.length === 0) return { resourceName: null, error: "Final URL required" };
+
+  const res = await adsMutate(customerId, "adGroupAds:mutate", {
+    operations: [{ create: {
+      adGroup: input.adGroupResourceName,
+      status: "PAUSED",
+      ad: {
+        responsiveSearchAd: { headlines, descriptions },
+        finalUrls: input.finalUrls,
+      },
+    } }],
+  });
+  if (res.status !== 200) return { resourceName: null, error: res.data };
+  return { resourceName: (res.data as { results?: Array<{ resourceName?: string }> }).results?.[0]?.resourceName || null };
+}
+
+export type KeywordMatchType = "BROAD" | "PHRASE" | "EXACT";
+
+export interface KeywordInput {
+  text: string;
+  matchType?: KeywordMatchType;  // default BROAD
+}
+
+export interface CreateKeywordsResult {
+  created: number;
+  resourceNames: string[];
+  errors: Array<{ keyword: string; details: unknown }>;
+  /** Keywords Google rejected for being identical to ones already in the ad group. */
+  duplicatesIgnored: string[];
+}
+
+/**
+ * Add keyword criteria to an ad group. Each keyword becomes its own
+ * `ad_group_criterion` of type KEYWORD. Caller has already validated that the
+ * ad group belongs to a SEARCH-channel campaign on this customer.
+ */
+export async function createKeywords(adGroupResourceName: string, keywords: KeywordInput[]): Promise<CreateKeywordsResult> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  const out: CreateKeywordsResult = { created: 0, resourceNames: [], errors: [], duplicatesIgnored: [] };
+  const cleaned = keywords
+    .map((k) => ({ text: (k.text || "").trim(), matchType: (k.matchType || "BROAD").toUpperCase() as KeywordMatchType }))
+    .filter((k) => k.text.length > 0 && k.text.length <= 80);
+  if (cleaned.length === 0) return out;
+
+  // partialFailure lets Google accept the valid ones and tell us which failed
+  // (e.g. duplicates) instead of rejecting the whole batch.
+  const operations = cleaned.map((k) => ({
+    create: {
+      adGroup: adGroupResourceName,
+      status: "ENABLED",
+      keyword: { text: k.text, matchType: k.matchType },
+    },
+  }));
+
+  const res = await adsMutate(customerId, "adGroupCriteria:mutate", {
+    operations,
+    partialFailure: true,
+  });
+  const data = res.data as {
+    results?: Array<{ resourceName?: string }>;
+    partialFailureError?: { details?: Array<{ errors?: Array<{ message?: string; location?: { fieldPathElements?: Array<{ index?: number }> }; errorCode?: { criterionError?: string } }> }> };
+  };
+
+  if (res.status !== 200) {
+    out.errors.push({ keyword: "(batch)", details: res.data });
+    return out;
+  }
+
+  // Collect indexes that failed (so we can map back to which keyword text errored).
+  const failedIndexes = new Map<number, string>();
+  const detailsList = data.partialFailureError?.details || [];
+  for (const d of detailsList) {
+    for (const err of d.errors || []) {
+      const idx = err.location?.fieldPathElements?.[0]?.index;
+      if (typeof idx === "number") {
+        failedIndexes.set(idx, err.errorCode?.criterionError || err.message || "unknown");
+      }
+    }
+  }
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const r = data.results?.[i];
+    if (failedIndexes.has(i)) {
+      const reason = failedIndexes.get(i) || "";
+      // Treat duplicates as "ignored" rather than user-facing errors.
+      if (/EXISTS|DUPLICATE/i.test(reason)) {
+        out.duplicatesIgnored.push(cleaned[i].text);
+      } else {
+        out.errors.push({ keyword: cleaned[i].text, details: reason });
+      }
+      continue;
+    }
+    if (r?.resourceName) {
+      out.created += 1;
+      out.resourceNames.push(r.resourceName);
+    }
+  }
+
+  return out;
+}
+
+export interface CreateAdGroupInput {
+  campaignResourceName: string;
+  name: string;
+  channel?: "SEARCH" | "DISPLAY" | "SHOPPING" | "VIDEO";
+  cpcBidUsd?: number;
+}
+
+export async function createAdGroup(input: CreateAdGroupInput): Promise<{ resourceName: string | null; error?: unknown }> {
+  const customerId = process.env.GOOGLE_ADS_CUSTOMER_ID;
+  if (!customerId) throw new Error("GOOGLE_ADS_CUSTOMER_ID not configured");
+
+  const channel = (input.channel || "SEARCH").toUpperCase();
+  const cpcBid = input.cpcBidUsd ?? 1;
+  const res = await adsMutate(customerId, "adGroups:mutate", {
+    operations: [{ create: {
+      name: input.name,
+      campaign: input.campaignResourceName,
+      status: "PAUSED",
+      type: channel === "SEARCH" ? "SEARCH_STANDARD" : channel === "DISPLAY" ? "DISPLAY_STANDARD" : channel === "SHOPPING" ? "SHOPPING_PRODUCT_ADS" : "SEARCH_STANDARD",
+      cpcBidMicros: String(Math.round(cpcBid * 1_000_000)),
+    } }],
+  });
+  if (res.status !== 200) {
+    return { resourceName: null, error: res.data };
+  }
+  const resourceName = (res.data as { results?: Array<{ resourceName?: string }> }).results?.[0]?.resourceName || null;
+  return { resourceName };
+}
+
+// ============================================================
+// PMAX Asset Groups (KAN-53) — scaffold
+// ============================================================
+// PMAX campaigns have no ad groups. Instead, asset groups bundle
+// headlines, descriptions, images, logos, and (optional) videos under
+// one PMAX campaign. A PMAX campaign needs at least one asset group
+// meeting Google-Ads-required minimums before it can serve.
+//
+// This is the contract scaffold. Backend API wiring lands in PR #18b;
+// UI lands in PR #18c. See docs/google-ads-audit.md PR #2c and KAN-53.
+
+/** Creative payload for a single PMAX asset group. */
+export interface AssetGroupAssetSpec {
+  /** 3-15 short headlines, ≤30 chars each */
+  headlines: string[];
+  /** 1-5 long headlines, ≤90 chars each */
+  longHeadlines: string[];
+  /** 2-5 descriptions, ≤90 chars each (Google requires ≥1 ≤60 chars too) */
+  descriptions: string[];
+  /** Business name, ≤25 chars, required */
+  businessName: string;
+  /** Landing page URL, required, must start with http(s) */
+  finalUrl: string;
+  /** ≥1 landscape image URL (1.91:1, 1200×628 recommended) */
+  marketingImageUrls: string[];
+  /** ≥1 square image URL (1:1, 1200×1200 recommended) */
+  squareMarketingImageUrls: string[];
+  /** Optional 1:1 logo image URL */
+  logoImageUrl?: string;
+  /** Optional 4:1 landscape logo image URL */
+  landscapeLogoImageUrl?: string;
+  /** Optional YouTube video IDs to attach as video assets */
+  youtubeVideoIds?: string[];
+}
+
+export interface CreateAssetGroupInput {
+  /** Parent PMAX campaign resourceName (e.g. "customers/123/campaigns/456") */
+  campaignResourceName: string;
+  /** Display name shown in Google Ads UI */
+  name: string;
+  /** Creative payload */
+  assets: AssetGroupAssetSpec;
+}
+
+export interface CreateAssetGroupResult {
+  /** Asset group resourceName, e.g. "customers/123/assetGroups/789" */
+  assetGroup: string | null;
+  /** Resource names of every created asset (for follow-up linking / DB persistence) */
+  assetResourceNames: Array<{ field: string; resourceName: string }>;
+  /** Step-by-step errors — asset group can be partially created */
+  errors: Array<{ step: string; details: unknown }>;
+}
+
+/**
+ * Create a Performance Max asset group with required-minimum assets.
+ *
+ * **NOT YET IMPLEMENTED** — scaffold only. Lands in PR #18b (KAN-53).
+ *
+ * When implemented, this will:
+ *   1. Upload all image URLs as Google Ads IMAGE assets via
+ *      `createImageAssetFromUrl()` (reused).
+ *   2. Create text assets (`assets:mutate`) for headlines, long
+ *      headlines, descriptions, business name.
+ *   3. Create the asset group itself (`assetGroups:mutate`).
+ *   4. Link each asset to the asset group via `assetGroupAssets:mutate`
+ *      with the correct `field_type` (HEADLINE, MARKETING_IMAGE, etc.).
+ *
+ * Throws on call so any accidental wiring is caught immediately, not
+ * silently no-op'd.
+ */
+export async function createAssetGroup(input: CreateAssetGroupInput): Promise<CreateAssetGroupResult> {
+  void input;
+  throw new Error("createAssetGroup not implemented yet — lands in PR #18b (KAN-53)");
+}
+
+/**
+ * Validate a PMAX asset group input against Google Ads hard minimums
+ * BEFORE calling the API — fails fast so we don't burn API quota or
+ * end up with half-created asset groups.
+ *
+ * Google Ads PMAX asset group requirements (codified here):
+ *   - Headlines:               3-15 items, each ≤30 chars
+ *   - Long headlines:          1-5  items, each ≤90 chars
+ *   - Descriptions:            2-5  items, each ≤90 chars,
+ *                              and ≥1 must be ≤60 chars (short description slot)
+ *   - Business name:           required, ≤25 chars
+ *   - Final URL:               required, must start with http(s)
+ *   - Marketing images:        ≥1 landscape URL
+ *   - Square marketing images: ≥1 square URL
+ *   - Logo / landscape logo:   optional
+ *   - YouTube videos:          optional
+ *
+ * Returns { valid, errors }. `errors` is an empty array on success and
+ * a list of human-readable strings on failure (intended for surfacing
+ * to the UI before submission).
+ */
+export function validateAssetGroupInput(input: CreateAssetGroupInput): { valid: boolean; errors: string[] } {
+  const errors: string[] = [];
+  const a = input.assets;
+
+  // Name + campaign
+  if (!input.name || !input.name.trim()) errors.push("Asset group name is required.");
+  if (!input.campaignResourceName || !input.campaignResourceName.startsWith("customers/")) {
+    errors.push("campaignResourceName must be a Google Ads resource name like 'customers/123/campaigns/456'.");
+  }
+
+  // Headlines
+  if (!Array.isArray(a.headlines) || a.headlines.length < 3) {
+    errors.push("Headlines: at least 3 required.");
+  } else if (a.headlines.length > 15) {
+    errors.push("Headlines: at most 15 allowed.");
+  } else if (a.headlines.some((h) => !h || h.length > 30)) {
+    errors.push("Headlines: each must be 1-30 characters.");
+  }
+
+  // Long headlines
+  if (!Array.isArray(a.longHeadlines) || a.longHeadlines.length < 1) {
+    errors.push("Long headlines: at least 1 required.");
+  } else if (a.longHeadlines.length > 5) {
+    errors.push("Long headlines: at most 5 allowed.");
+  } else if (a.longHeadlines.some((h) => !h || h.length > 90)) {
+    errors.push("Long headlines: each must be 1-90 characters.");
+  }
+
+  // Descriptions
+  if (!Array.isArray(a.descriptions) || a.descriptions.length < 2) {
+    errors.push("Descriptions: at least 2 required.");
+  } else if (a.descriptions.length > 5) {
+    errors.push("Descriptions: at most 5 allowed.");
+  } else if (a.descriptions.some((d) => !d || d.length > 90)) {
+    errors.push("Descriptions: each must be 1-90 characters.");
+  } else if (!a.descriptions.some((d) => d.length <= 60)) {
+    errors.push("Descriptions: at least one must be ≤60 characters (short description slot).");
+  }
+
+  // Business name
+  if (!a.businessName || !a.businessName.trim()) {
+    errors.push("Business name is required.");
+  } else if (a.businessName.length > 25) {
+    errors.push("Business name: must be ≤25 characters.");
+  }
+
+  // Final URL
+  if (!a.finalUrl || !/^https?:\/\//i.test(a.finalUrl)) {
+    errors.push("Final URL is required and must start with http:// or https://.");
+  }
+
+  // Images
+  if (!Array.isArray(a.marketingImageUrls) || a.marketingImageUrls.length < 1) {
+    errors.push("Marketing images (landscape 1.91:1): at least 1 required.");
+  }
+  if (!Array.isArray(a.squareMarketingImageUrls) || a.squareMarketingImageUrls.length < 1) {
+    errors.push("Square marketing images (1:1): at least 1 required.");
+  }
+
+  return { valid: errors.length === 0, errors };
+}

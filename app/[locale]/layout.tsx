@@ -1,32 +1,30 @@
 import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
 import { Auth0Provider } from "@auth0/nextjs-auth0";
-import { Analytics } from "@vercel/analytics/next";
-import Script from "next/script";
 import { notFound } from "next/navigation";
-import { isValidLocale, type Locale } from "@/lib/i18n";
+import { getDictionary, isValidLocale, locales, type Locale } from "@/lib/i18n";
 import WeChatGuard from "@/components/WeChatGuard";
+import { getLocaleMetadata } from "@/lib/seo";
 import "../globals.css";
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
-  subsets: ["latin"],
-});
-
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
-  subsets: ["latin"],
-});
-
-export const metadata: Metadata = {
-  title: "AutoClaw | AI Marketing Agents That Run 24/7",
-  description:
-    "Deploy AI-powered marketing agents that run 24/7. Email outreach, content creation, lead generation, SEO, and social media — all automated. Free tier available.",
-  icons: { icon: "/logo.svg" },
-};
-
 export function generateStaticParams() {
-  return [{ locale: "en" }, { locale: "zh" }];
+  return locales.map((locale) => ({ locale }));
+}
+
+export async function generateMetadata({
+  params,
+}: {
+  params: Promise<{ locale: string }>;
+}): Promise<Metadata> {
+  const { locale } = await params;
+  if (!isValidLocale(locale)) {
+    return {};
+  }
+
+  const dict = getDictionary(locale as Locale);
+  return {
+    ...getLocaleMetadata(locale as Locale),
+    category: dict.landing.heroTag,
+  };
 }
 
 export default async function LocaleLayout({
@@ -40,28 +38,9 @@ export default async function LocaleLayout({
   if (!isValidLocale(locale)) notFound();
 
   return (
-    <html lang={locale}>
-      <head>
-        <Script
-          src="https://www.googletagmanager.com/gtag/js?id=G-XV7GLZ82LV"
-          strategy="afterInteractive"
-        />
-        <Script id="google-analytics" strategy="afterInteractive">
-          {`
-            window.dataLayer = window.dataLayer || [];
-            function gtag(){dataLayer.push(arguments);}
-            gtag('js', new Date());
-            gtag('config', 'G-XV7GLZ82LV');
-          `}
-        </Script>
-      </head>
-      <body
-        className={`${geistSans.variable} ${geistMono.variable} antialiased`}
-      >
-        <WeChatGuard />
-        <Auth0Provider>{children}</Auth0Provider>
-        <Analytics />
-      </body>
-    </html>
+    <>
+      <WeChatGuard />
+      <Auth0Provider>{children}</Auth0Provider>
+    </>
   );
 }

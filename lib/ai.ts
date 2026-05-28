@@ -1,6 +1,10 @@
 const CEREBRAS_API_KEY = process.env.CEREBRAS_API_KEY;
 const NVIDIA_API_KEY = process.env.NVIDIA_API_KEY;
 const GOOGLE_AI_API = process.env.GOOGLE_AI_API;
+const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
+const ALIBABA_AI_BASE_URL = process.env.ALIBABA_AI_BASE_URL || "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
+const XPILOT_API_KEY = process.env.XPILOT_API_KEY;
+const XPILOT_BASE_URL = process.env.XPILOT_BASE_URL || "https://xpilot.jytech.us/api/v1";
 
 interface ChatMessage {
   role: "system" | "user" | "assistant";
@@ -12,12 +16,18 @@ interface AIResponse {
   provider: string;
   model: string;
   usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+  fallbackWarning?: string;
 }
 
 export interface ByokKeys {
   openai?: string;
   anthropic?: string;
   google?: string;
+  alibaba?: string;
+  cerebras?: string;
+  tavily?: string;
+  firecrawl?: string;
+  pdl?: string;
 }
 
 // ── Model Registry ──
@@ -32,8 +42,9 @@ export interface ModelInfo {
 
 export const AVAILABLE_MODELS: ModelInfo[] = [
   // Platform-provided (free for users)
-  { id: "cerebras/gpt-oss-120b", name: "Cerebras GPT-OSS 120B", provider: "cerebras", costPer1MInput: 0, costPer1MOutput: 0 },
-  { id: "nvidia/llama-3.1-8b", name: "NVIDIA Llama 3.1 8B", provider: "nvidia", costPer1MInput: 0, costPer1MOutput: 0 },
+  { id: "cerebras/gpt-oss-120b", name: "OpenAI GPT-OSS 120B", provider: "cerebras", costPer1MInput: 0, costPer1MOutput: 0 },
+  { id: "cerebras/llama-3.3-70b", name: "Meta Llama 3.3 70B", provider: "cerebras", costPer1MInput: 0, costPer1MOutput: 0 },
+  { id: "nvidia/llama-3.1-8b", name: "Meta Llama 3.1 8B", provider: "nvidia", costPer1MInput: 0, costPer1MOutput: 0 },
   { id: "google/gemini-2.0-flash", name: "Gemini 2.0 Flash", provider: "google", costPer1MInput: 10, costPer1MOutput: 40 },
   // BYOK models
   { id: "openai/gpt-4o-mini", name: "GPT-4o Mini", provider: "openai", costPer1MInput: 15, costPer1MOutput: 60, requiresByok: "openai" },
@@ -42,6 +53,15 @@ export const AVAILABLE_MODELS: ModelInfo[] = [
   { id: "anthropic/claude-haiku", name: "Claude Haiku 3.5", provider: "anthropic", costPer1MInput: 80, costPer1MOutput: 400, requiresByok: "anthropic" },
   { id: "google/gemini-2.5-pro", name: "Gemini 2.5 Pro", provider: "google", costPer1MInput: 125, costPer1MOutput: 1000, requiresByok: "google" },
   { id: "google/gemini-2.5-flash", name: "Gemini 2.5 Flash", provider: "google", costPer1MInput: 15, costPer1MOutput: 60, requiresByok: "google" },
+  { id: "alibaba/qwen-plus", name: "Alibaba Qwen Plus", provider: "alibaba", costPer1MInput: 11.5, costPer1MOutput: 28.7, requiresByok: "alibaba" },
+  { id: "alibaba/qwen-turbo", name: "Alibaba Qwen Turbo", provider: "alibaba", costPer1MInput: 5, costPer1MOutput: 20, requiresByok: "alibaba" },
+  // BYOK Cerebras
+  { id: "cerebras/qwen-3-235b", name: "Alibaba Qwen 3 235B", provider: "cerebras", costPer1MInput: 0, costPer1MOutput: 0, requiresByok: "cerebras" },
+  { id: "cerebras/qwen-3-coder-480b", name: "Alibaba Qwen 3 Coder 480B", provider: "cerebras", costPer1MInput: 0, costPer1MOutput: 0, requiresByok: "cerebras" },
+  { id: "cerebras/llama3.1-8b", name: "Meta Llama 3.1 8B", provider: "cerebras", costPer1MInput: 0, costPer1MOutput: 0, requiresByok: "cerebras" },
+  // xPilot gateway (JYTech — platform key, billed per call via xPilot credits)
+  { id: "xpilot/gpt-4o", name: "GPT-4o (xPilot)", provider: "xpilot", costPer1MInput: 250, costPer1MOutput: 1000 },
+  { id: "xpilot/claude-sonnet", name: "Claude Sonnet (xPilot)", provider: "xpilot", costPer1MInput: 300, costPer1MOutput: 1500 },
 ];
 
 export const DEFAULT_MODEL = "cerebras/gpt-oss-120b";
@@ -166,9 +186,109 @@ async function callGoogle(apiKey: string, model: string, messages: ChatMessage[]
   };
 }
 
+// --- OpenRouter (routes to any model via OpenRouter API) ---
+async function callOpenRouter(model: string, messages: ChatMessage[], maxTokens: number): Promise<AIResponse> {
+  if (!OPENROUTER_API_KEY) throw new Error("OPENROUTER_API_KEY not set");
+
+  const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${OPENROUTER_API_KEY}`,
+      "HTTP-Referer": "https://autoclaw.ai",
+      "X-Title": "AutoClaw",
+    },
+    body: JSON.stringify({ model, messages, max_tokens: maxTokens }),
+  });
+
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(`OpenRouter error ${res.status}: ${err}`);
+  }
+
+  const data = await res.json();
+  return {
+    content: data.choices?.[0]?.message?.content || "",
+    provider: "openrouter",
+    model,
+    usage: data.usage ? {
+      prompt_tokens: data.usage.prompt_tokens || 0,
+      completion_tokens: data.usage.completion_tokens || 0,
+      total_tokens: data.usage.total_tokens || 0,
+    } : undefined,
+  };
+}
+
+// --- xPilot (JYTech gateway — flat prompt+system, NOT OpenAI messages) ---
+async function callXPilot(apiKey: string, model: string, messages: ChatMessage[], maxTokens: number): Promise<AIResponse> {
+  // xPilot's /text/generate takes a single `prompt` + optional `system`, so flatten the message list.
+  const sys = messages.filter((m) => m.role === "system").map((m) => m.content);
+  const rest = messages.filter((m) => m.role !== "system");
+  const system = sys.length ? sys.join("\n\n") : undefined;
+  const prompt = rest.length === 1
+    ? rest[0].content
+    : rest.map((m) => `${m.role.toUpperCase()}: ${m.content}`).join("\n\n");
+
+  const res = await fetch(`${XPILOT_BASE_URL}/text/generate`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({ model, prompt, system, max_tokens: maxTokens }),
+  });
+
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(`xpilot error ${res.status}: ${err}`);
+  }
+
+  const data = await res.json();
+  return {
+    content: data.content || "",
+    provider: "xpilot",
+    model: data.model || model,
+    usage: data.usage ? {
+      prompt_tokens: data.usage.prompt_tokens || 0,
+      completion_tokens: data.usage.completion_tokens || 0,
+      total_tokens: data.usage.total_tokens || 0,
+    } : undefined,
+  };
+}
+
+// ── Benchmark-based auto model cache ──
+// In-memory cache of the best model from benchmarks (refreshed on cold start or every 1h)
+let _cachedBestModel: { modelId: string; provider: string; fetchedAt: number } | null = null;
+const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+
+async function getBenchmarkBestModel(): Promise<{ modelId: string; provider: string } | null> {
+  if (_cachedBestModel && Date.now() - _cachedBestModel.fetchedAt < CACHE_TTL_MS) {
+    return { modelId: _cachedBestModel.modelId, provider: _cachedBestModel.provider };
+  }
+  try {
+    const { neon } = await import("@neondatabase/serverless");
+    const sql = neon(process.env.DATABASE_URL!);
+    const rows = await sql`
+      SELECT model_id, provider FROM model_benchmarks
+      WHERE is_available = true AND score_total > 30
+      AND run_id = (SELECT run_id FROM model_benchmarks ORDER BY created_at DESC LIMIT 1)
+      ORDER BY score_total DESC LIMIT 1
+    `;
+    if (rows.length > 0) {
+      const best = { modelId: rows[0].model_id as string, provider: rows[0].provider as string };
+      _cachedBestModel = { ...best, fetchedAt: Date.now() };
+      return best;
+    }
+  } catch (e) {
+    console.warn("[AI] Failed to fetch benchmark best model:", e);
+  }
+  return null;
+}
+
 // ── Model ID → API model mapping ──
 const MODEL_API_MAP: Record<string, string> = {
   "cerebras/gpt-oss-120b": "gpt-oss-120b",
+  "cerebras/llama-3.3-70b": "llama-3.3-70b",
   "nvidia/llama-3.1-8b": "meta/llama-3.1-8b-instruct",
   "google/gemini-2.0-flash": "gemini-2.0-flash",
   "openai/gpt-4o-mini": "gpt-4o-mini",
@@ -177,6 +297,13 @@ const MODEL_API_MAP: Record<string, string> = {
   "anthropic/claude-haiku": "claude-haiku-4-5-20251001",
   "google/gemini-2.5-pro": "gemini-2.5-pro",
   "google/gemini-2.5-flash": "gemini-2.5-flash",
+  "alibaba/qwen-plus": "qwen-plus",
+  "alibaba/qwen-turbo": "qwen-turbo",
+  "cerebras/qwen-3-235b": "qwen-3-235b-a22b-instruct-2507",
+  "cerebras/qwen-3-coder-480b": "qwen-3-coder-480b",
+  "cerebras/llama3.1-8b": "llama3.1-8b",
+  "xpilot/gpt-4o": "openai/gpt-4o",
+  "xpilot/claude-sonnet": "anthropic/claude-sonnet-4",
 };
 
 export async function chatWithAI(messages: ChatMessage[], maxTokens = 500, byok?: ByokKeys, selectedModel?: string): Promise<AIResponse> {
@@ -187,8 +314,9 @@ export async function chatWithAI(messages: ChatMessage[], maxTokens = 500, byok?
       const apiModel = MODEL_API_MAP[selectedModel] || selectedModel;
       const { provider } = modelInfo;
 
-      if (provider === "cerebras" && CEREBRAS_API_KEY) {
-        return await callOpenAICompatible("https://api.cerebras.ai/v1/chat/completions", CEREBRAS_API_KEY, apiModel, provider, messages, maxTokens);
+      if (provider === "cerebras") {
+        const key = byok?.cerebras || CEREBRAS_API_KEY;
+        if (key) return await callOpenAICompatible("https://api.cerebras.ai/v1/chat/completions", key, apiModel, provider, messages, maxTokens);
       }
       if (provider === "nvidia" && NVIDIA_API_KEY) {
         return await callOpenAICompatible("https://integrate.api.nvidia.com/v1/chat/completions", NVIDIA_API_KEY, apiModel, provider, messages, maxTokens);
@@ -203,59 +331,96 @@ export async function chatWithAI(messages: ChatMessage[], maxTokens = 500, byok?
       if (provider === "anthropic" && byok?.anthropic) {
         return await callAnthropic(byok.anthropic, apiModel, messages, maxTokens);
       }
+      if (provider === "alibaba" && byok?.alibaba) {
+        return await callOpenAICompatible(`${ALIBABA_AI_BASE_URL}/chat/completions`, byok.alibaba, apiModel, provider, messages, maxTokens);
+      }
+      if (provider === "xpilot" && XPILOT_API_KEY) {
+        return await callXPilot(XPILOT_API_KEY, apiModel, messages, maxTokens);
+      }
       // If the selected model can't be used, fall through to auto
     }
   }
 
   // Auto mode: BYOK keys first, then platform keys
-  if (byok?.openai) {
-    try {
-      return await callOpenAICompatible("https://api.openai.com/v1/chat/completions", byok.openai, "gpt-4o-mini", "openai", messages, maxTokens);
-    } catch (e) {
-      console.error("BYOK OpenAI failed:", e);
+  // Collect all provider errors for diagnostics
+  const providerErrors: { provider: string; error: string }[] = [];
+  const extractError = (e: unknown): string => {
+    if (!(e instanceof Error)) return String(e);
+    // Parse structured errors (e.g. "Google error 429: {...json...}")
+    const msg = e.message;
+    const statusMatch = msg.match(/error (\d+):\s*([\s\S]*)/);
+    if (statusMatch) {
+      const status = statusMatch[1];
+      const body = statusMatch[2];
+      // Try to extract a meaningful message from JSON error body
+      try {
+        const parsed = JSON.parse(body);
+        const detail = parsed.error?.message || parsed.message || parsed.error?.status || body.slice(0, 300);
+        return `HTTP ${status}: ${detail}`;
+      } catch {
+        return `HTTP ${status}: ${body.slice(0, 300)}`;
+      }
+    }
+    return msg.slice(0, 300);
+  };
+
+  // Build ordered provider list: benchmark winner first, then fallbacks
+  const providers: { name: string; call: () => Promise<AIResponse> }[] = [];
+
+  // 1. Benchmark-selected best model (auto-adjusted weekly)
+  const benchBest = await getBenchmarkBestModel();
+  if (benchBest) {
+    const { modelId, provider: bestProvider } = benchBest;
+    // Route to correct API based on provider
+    if (bestProvider === "cerebras" && CEREBRAS_API_KEY) {
+      const apiModel = MODEL_API_MAP[modelId] || modelId.replace("cerebras/", "");
+      providers.push({ name: `Benchmark: ${modelId}`, call: () => callOpenAICompatible("https://api.cerebras.ai/v1/chat/completions", CEREBRAS_API_KEY, apiModel, "cerebras", messages, maxTokens) });
+    } else if (bestProvider === "nvidia" && NVIDIA_API_KEY) {
+      const apiModel = MODEL_API_MAP[modelId] || modelId.replace("nvidia/", "");
+      providers.push({ name: `Benchmark: ${modelId}`, call: () => callOpenAICompatible("https://integrate.api.nvidia.com/v1/chat/completions", NVIDIA_API_KEY, apiModel, "nvidia", messages, maxTokens) });
+    } else if (bestProvider === "google" && GOOGLE_AI_API) {
+      const apiModel = MODEL_API_MAP[modelId] || modelId.replace("google/", "");
+      providers.push({ name: `Benchmark: ${modelId}`, call: () => callGoogle(GOOGLE_AI_API, apiModel, messages, maxTokens) });
+    } else if (bestProvider === "openrouter" && OPENROUTER_API_KEY) {
+      // OpenRouter model ID is stored as "openrouter/actual-model-id", extract the actual ID
+      const orModel = modelId.replace("openrouter/", "");
+      providers.push({ name: `Benchmark: ${modelId}`, call: () => callOpenRouter(orModel, messages, maxTokens) });
     }
   }
 
-  if (byok?.anthropic) {
-    try {
-      return await callAnthropic(byok.anthropic, "claude-sonnet-4-20250514", messages, maxTokens);
-    } catch (e) {
-      console.error("BYOK Anthropic failed:", e);
-    }
-  }
-
-  if (byok?.google) {
-    try {
-      return await callGoogle(byok.google, "gemini-2.0-flash", messages, maxTokens);
-    } catch (e) {
-      console.error("BYOK Google failed:", e);
-    }
-  }
-
-  // Platform keys (Cerebras → NVIDIA → Google Gemini Flash)
+  // 2. Platform keys as fallback
   if (CEREBRAS_API_KEY) {
+    providers.push({ name: "Cerebras qwen-3-235b", call: () => callOpenAICompatible("https://api.cerebras.ai/v1/chat/completions", CEREBRAS_API_KEY, "qwen-3-235b-a22b-instruct-2507", "cerebras", messages, maxTokens) });
+  }
+  if (GOOGLE_AI_API) providers.push({ name: "Google", call: () => callGoogle(GOOGLE_AI_API, "gemini-2.0-flash", messages, maxTokens) });
+
+  // 3. xPilot paid gateway — after free platform keys, before BYOK
+  if (XPILOT_API_KEY) providers.push({ name: "xPilot", call: () => callXPilot(XPILOT_API_KEY, "openai/gpt-4o", messages, maxTokens) });
+
+  // BYOK keys as fallback
+  if (byok?.openai) providers.push({ name: "BYOK OpenAI", call: () => callOpenAICompatible("https://api.openai.com/v1/chat/completions", byok.openai!, "gpt-4o-mini", "openai", messages, maxTokens) });
+  if (byok?.anthropic) providers.push({ name: "BYOK Anthropic", call: () => callAnthropic(byok.anthropic!, "claude-sonnet-4-20250514", messages, maxTokens) });
+  if (byok?.google) providers.push({ name: "BYOK Google", call: () => callGoogle(byok.google!, "gemini-2.0-flash", messages, maxTokens) });
+  if (byok?.alibaba) providers.push({ name: "BYOK Alibaba", call: () => callOpenAICompatible(`${ALIBABA_AI_BASE_URL}/chat/completions`, byok.alibaba!, "qwen-turbo", "alibaba", messages, maxTokens) });
+
+  // Try at most 3 providers: benchmark winner → platform key → BYOK fallback
+  const MAX_FALLBACKS = 3;
+  for (const p of providers.slice(0, MAX_FALLBACKS)) {
     try {
-      return await callOpenAICompatible("https://api.cerebras.ai/v1/chat/completions", CEREBRAS_API_KEY, "gpt-oss-120b", "cerebras", messages, maxTokens);
+      const result = await p.call();
+      // If we had to fallback, attach warning info
+      if (providerErrors.length > 0) {
+        result.fallbackWarning = providerErrors.map(e => `${e.provider}: ${e.error}`).join("; ");
+      }
+      return result;
     } catch (e) {
-      console.error("Cerebras failed:", e);
+      const errMsg = extractError(e);
+      providerErrors.push({ provider: p.name, error: errMsg });
+      console.warn(`[AI fallback] ${p.name} failed: ${errMsg}`);
     }
   }
 
-  if (NVIDIA_API_KEY) {
-    try {
-      return await callOpenAICompatible("https://integrate.api.nvidia.com/v1/chat/completions", NVIDIA_API_KEY, "meta/llama-3.1-8b-instruct", "nvidia", messages, maxTokens);
-    } catch (e) {
-      console.error("NVIDIA failed:", e);
-    }
-  }
-
-  if (GOOGLE_AI_API) {
-    try {
-      return await callGoogle(GOOGLE_AI_API, "gemini-2.0-flash", messages, maxTokens);
-    } catch (e) {
-      console.error("Google Gemini Flash failed:", e);
-    }
-  }
-
-  throw new Error("No AI provider available");
+  // All providers failed — throw with full error chain
+  const errorChain = providerErrors.map((e) => `${e.provider}: ${e.error}`).join("\n");
+  throw new Error(`All AI providers failed:\n${errorChain}`);
 }
